@@ -290,7 +290,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             sttConfig.model = endpoint.model
             session = GrokSttSession(config: sttConfig)
         } else {
-            session = BatchSpeechSession(endpoint: endpoint, vocabulary: lexicon.keyTermsForStt)
+            session = BatchSpeechSession(endpoint: endpoint, vocabulary: lexicon.termsForPolish)
         }
         session.onPartial = { [weak self] text in
             guard let self else { return }
@@ -489,7 +489,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let id = UUID()
         pendingResultID = id
         let activeLexicon = lexicon
-        let config = PolishConfig(endpoint: endpoint, vocabulary: activeLexicon.termsForPolish)
+        let cutoff = Date().addingTimeInterval(-15 * 60)
+        let recent = history.entries
+            .prefix(5)
+            .filter { $0.date >= cutoff }
+            .map(\.text)
+        let appName = NSWorkspace.shared.frontmostApplication?.localizedName
+        let config = PolishConfig(
+            endpoint: endpoint,
+            vocabulary: activeLexicon.termsForPolish,
+            recentContext: Array(recent.reversed()),
+            appName: appName
+        )
         Polisher.polish(prepared, config: config) { [weak self] result in
             guard let self, self.pendingResultID == id else { return }
             self.pendingResultID = nil
@@ -1057,6 +1068,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func offerVoiceIsolationIfNeeded() {
         guard !offeredVoiceIsolation else { return }
         guard !CommandLine.arguments.contains(where: { $0.hasPrefix("--self-test") || $0.hasPrefix("--open-") }) else { return }
+        guard (selectedInputDevice() ?? AudioDevices.defaultInputDevice())?.isBuiltIn == true else { return }
         let preferred = AVCaptureDevice.preferredMicrophoneMode
         guard preferred != .voiceIsolation else { return }
         offeredVoiceIsolation = true

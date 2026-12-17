@@ -6,6 +6,15 @@ public struct AudioInputDevice: Equatable, Sendable {
     /// Stable across reconnects and reboots; used to persist the user's choice.
     public let uid: String
     public let name: String
+    /// True for the Mac's built-in microphone; false for USB/Bluetooth/virtual devices.
+    public let isBuiltIn: Bool
+
+    public init(id: AudioDeviceID, uid: String, name: String, isBuiltIn: Bool = true) {
+        self.id = id
+        self.uid = uid
+        self.name = name
+        self.isBuiltIn = isBuiltIn
+    }
 }
 
 /// Core Audio queries for input-capable devices.
@@ -43,12 +52,24 @@ public enum AudioDevices {
         inputDevices().first { $0.uid == uid }
     }
 
+    public static func isBuiltInDevice(_ id: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &transport) == noErr else { return false }
+        return transport == kAudioDeviceTransportTypeBuiltIn
+    }
+
     private static func inputDevice(id: AudioDeviceID) -> AudioInputDevice? {
         guard inputChannelCount(id) > 0,
               let uid = stringProperty(id, kAudioDevicePropertyDeviceUID),
               let name = stringProperty(id, kAudioObjectPropertyName)
         else { return nil }
-        return AudioInputDevice(id: id, uid: uid, name: name)
+        return AudioInputDevice(id: id, uid: uid, name: name, isBuiltIn: isBuiltInDevice(id))
     }
 
     private static func inputChannelCount(_ id: AudioDeviceID) -> Int {

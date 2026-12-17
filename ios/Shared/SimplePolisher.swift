@@ -23,10 +23,12 @@ public final class SimplePolisher: TextPolishing, @unchecked Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
         let vocab = Self.relevantVocabulary(vocabulary, for: trimmed)
+        let isReasoning = model.lowercased().contains("reasoning") && !model.lowercased().contains("non-reasoning")
+        let maxTokens = isReasoning ? max(1536, trimmed.count * 4) : max(256, trimmed.count * 2)
         let payload: [String: Any] = [
             "model": model,
             "temperature": 0,
-            "max_tokens": max(256, trimmed.count * 2),
+            "max_tokens": maxTokens,
             "messages": [
                 ["role": "system", "content": Self.systemPrompt(vocabulary: vocab)],
                 ["role": "user", "content": "<transcript>\n\(trimmed)\n</transcript>"],
@@ -64,7 +66,7 @@ public final class SimplePolisher: TextPolishing, @unchecked Sendable {
         - When the speaker corrects themselves ("A, no wait, B" / "A，不对，是 B"), keep only the correction.
         - Pauses often make speech recognition split one sentence into fragments or insert periods before a final word ("I think we should. Ship it on Friday. If tests pass."; "删掉一些有问题的。Chase"). Join fragments that belong to one thought into one coherent sentence, with the right punctuation.
         - Make every sentence grammatical and natural. Spoken sentences are often broken: doubled subjects or verbs ("there are still some words … are still there"), run-ons, "one of the X" with a singular noun, wrong agreement or tense, missing or wrong small words. Rephrase just enough to fix them, reusing the speaker's own words, and use the right term when the speaker clearly fumbled one ("stopping words" → "stop words").
-        - Speech recognition also mishears words, especially acronyms, technical terms, and English words inside Chinese speech ("push it to get hub" → "push it to GitHub"; "the transcribe history" → "the transcription history"; "greater" → "grader"; "Chase" → "trace"; "NFT/SPP/SST data" → "SFT data"; "IL data" → "RL data"). Speech recognition may also emit stray foreign-script characters (e.g. Arabic, Devanagari, Cyrillic) for an English word (e.g. "نوش文page" → "Notion page"). When a word or garble is clearly wrong for the context and a similar-sounding word or vocabulary term obviously fits, use the word the speaker meant.
+        - Speech recognition also mishears words, especially acronyms, technical terms, and English words inside Chinese speech ("push it to get hub" → "push it to GitHub"; "the transcribe history" → "the transcription history"; "greater" → "grader"; "Chase" → "trace"; "NFT/SPP/SST data" → "SFT data"; "IL data" → "RL data"). In Chinese–English speech, ASR also frequently renders a spoken English word as nonsensical Chinese characters with similar pinyin (e.g. "把代码推到给他布" → "把代码推到 GitHub"). Whenever 1–4 Chinese characters look unidiomatic or semantically broken—especially adjacent to English words or technical concepts—sound out their pinyin and check if an English word or vocabulary term fits cleanly, without over-correcting valid literal Chinese words. Speech recognition may also emit stray foreign-script characters (e.g. Arabic, Devanagari, Cyrillic) for an English word (e.g. "نوش文page" → "Notion page"). When a word or garble is clearly wrong for the context and a similar-sounding word or vocabulary term obviously fits, use the word the speaker meant.
         - Fix punctuation, capitalization and spacing; remove ellipses and dashes caused by hesitation. Capitalize product, company and personal names when the context shows they are names (e.g. "cursor codebase" → "Cursor codebase", but "move the cursor" stays).
         Keep:
         - The speaker's voice: same tone, register and word choice. Casual stays casual (keep slang, contractions, "lol", 哈哈); formal stays formal. Fix errors, but don't rewrite sentences that are already fine or make them fancier.
@@ -76,7 +78,7 @@ public final class SimplePolisher: TextPolishing, @unchecked Sendable {
             prompt += "\n\nThe speaker's vocabulary: " + vocabulary.joined(separator: ", ") + ".\n"
             prompt += """
             - Spell these terms exactly as written when they occur.
-            - Speech recognition may have turned a term into a similar-sounding word or split a compound/CamelCase term into two ordinary words: letters spelled out ("g r p o"), a different English word or phrase ("laura" for LoRA, "greater" for grader, "Chase" for trace, "load bench" or "bot bench" for BotBench, "tile patch" or "TilePad" for tailpatch, "eval diff" for EvalDiff), stray foreign characters ("نوش" for Notion), or Chinese characters with the same or similar pinyin (同音字/近音字). When a word or short phrase sounds like a vocabulary term and fits the same technical or named role in the sentence, prefer the vocabulary term.
+            - Speech recognition may have turned a term into a similar-sounding word or split a compound/CamelCase term into two ordinary words: letters spelled out ("g r p o"), a different English word or phrase ("laura" for LoRA, "greater" for grader, "Chase" for trace, "pie torch" for PyTorch, "lang chain" for LangChain, "fast api" for FastAPI), stray foreign characters ("نوش" for Notion), or Chinese characters with the same or similar pinyin (同音字/近音字). When a word or short phrase sounds like a vocabulary term and fits the same technical or named role in the sentence, prefer the vocabulary term.
             - Keep ordinary words that are clearly used in their normal sense, even if they sound like a term (e.g. "move the cursor" stays when "Cursor" is a term).
             """
         }

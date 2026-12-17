@@ -175,7 +175,11 @@ public final class AudioRecorder {
         let engine = AVAudioEngine()
         let input = engine.inputNode
         var processing = false
-        if preferVoiceProcessing {
+        // Only enable Apple Voice Processing on built-in microphones. On external USB/Bluetooth
+        // headsets (especially 16 kHz-in / 48 kHz-out devices), macOS AUVoiceProcessor does not
+        // support Voice Isolation and triggers continuous downlink DSP I/O faults that degrade audio.
+        let isBuiltIn = device?.isBuiltIn ?? deviceID.map(AudioDevices.isBuiltInDevice) ?? false
+        if preferVoiceProcessing && isBuiltIn {
             do {
                 try input.setVoiceProcessingEnabled(true)
                 input.isVoiceProcessingBypassed = false
@@ -194,6 +198,8 @@ public final class AudioRecorder {
             } catch {
                 audioLog.error("voice processing unavailable, recording raw: \(error.localizedDescription, privacy: .public)")
             }
+        } else if preferVoiceProcessing {
+            audioLog.info("external microphone detected (builtIn=false); skipping voice processing for clean raw capture")
         }
         if let device {
             guard let unit = input.audioUnit else { throw RecorderError.deviceUnavailable(device.name) }

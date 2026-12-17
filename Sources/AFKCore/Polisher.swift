@@ -13,6 +13,10 @@ public enum OutputStyle: String, CaseIterable, Sendable {
 public struct PolishConfig: Sendable {
     public var endpoint: Endpoint
     public var vocabulary: [String]
+    /// Recent finalized transcripts (from the last ~15 min) for terminology disambiguation only.
+    public var recentContext: [String]
+    /// Active frontmost app name (e.g. "Cursor", "Slack", "Terminal") for domain context.
+    public var appName: String?
     /// Cloud models answer in ~1 s; local ones may first need to load into memory.
     public var timeout: TimeInterval
 
@@ -21,16 +25,34 @@ public struct PolishConfig: Sendable {
     public var apiKey: String { endpoint.apiKey ?? "" }
     public var model: String { endpoint.model }
 
-    public init(endpoint: Endpoint, vocabulary: [String] = []) {
+    public init(
+        endpoint: Endpoint,
+        vocabulary: [String] = [],
+        recentContext: [String] = [],
+        appName: String? = nil
+    ) {
         self.endpoint = endpoint
         self.vocabulary = vocabulary
+        self.recentContext = recentContext
+        self.appName = appName
         // Cloud chat APIs can spike past 10 s on longer transcripts; local models also need load time.
         self.timeout = 20
     }
 
     /// xAI with the given key (used by tests and older call sites).
-    public init(apiKey: String, model: String = PolishConfig.defaultModel, vocabulary: [String] = []) {
-        self.init(endpoint: Endpoint(provider: .xai, apiKey: apiKey, model: model), vocabulary: vocabulary)
+    public init(
+        apiKey: String,
+        model: String = PolishConfig.defaultModel,
+        vocabulary: [String] = [],
+        recentContext: [String] = [],
+        appName: String? = nil
+    ) {
+        self.init(
+            endpoint: Endpoint(provider: .xai, apiKey: apiKey, model: model),
+            vocabulary: vocabulary,
+            recentContext: recentContext,
+            appName: appName
+        )
     }
 }
 
@@ -61,7 +83,8 @@ public enum Polisher {
         - When the speaker corrects themselves ("A, no wait, B" / "A，不对，是 B"), keep only the correction.
         - Pauses often make speech recognition split one sentence into fragments or insert periods before a final word ("I think we should. Ship it on Friday. If tests pass."; "删掉一些有问题的。Chase"). Join fragments that belong to one thought into one coherent sentence, with the right punctuation.
         - Make every sentence grammatical and natural. Spoken sentences are often broken: doubled subjects or verbs ("there are still some words … are still there"), run-ons, "one of the X" with a singular noun, wrong agreement or tense, missing or wrong small words. Rephrase just enough to fix them, reusing the speaker's own words, and use the right term when the speaker clearly fumbled one ("stopping words" → "stop words").
-        - Speech recognition also mishears words, especially acronyms, technical terms, and English words inside Chinese speech ("push it to get hub" → "push it to GitHub"; "the transcribe history" → "the transcription history"; "greater" → "grader"; "Chase" → "trace"; "NFT/SPP/SST data" → "SFT data"; "IL data" → "RL data"). Speech recognition may also emit stray foreign-script characters (e.g. Arabic, Devanagari, Cyrillic) for an English word (e.g. "نوش文page" → "Notion page"). When a word or garble is clearly wrong for the context and a similar-sounding word or vocabulary term obviously fits, use the word the speaker meant.
+        - Speech recognition also mishears words, especially acronyms, technical terms, and English words inside Chinese speech ("push it to get hub" → "push it to GitHub"; "the transcribe history" → "the transcription history"; "greater" → "grader"; "Chase" → "trace"; "NFT/SPP/SST data" → "SFT data"; "IL data" → "RL data"). In Chinese–English speech, ASR also frequently renders a spoken English word as nonsensical Chinese characters with similar pinyin (e.g. "把代码推到给他布" → "把代码推到 GitHub"). Whenever 1–4 Chinese characters look unidiomatic or semantically broken—especially adjacent to English words or technical concepts—sound out their pinyin and check if an English word or vocabulary term fits cleanly, without over-correcting valid literal Chinese words. Speech recognition may also emit stray foreign-script characters (e.g. Arabic, Devanagari, Cyrillic) for an English word (e.g. "نوش文page" → "Notion page"). When a word or garble is clearly wrong for the context and a similar-sounding word or vocabulary term obviously fits, use the word the speaker meant.
+        - If <recent_context> is provided, it shows what the speaker dictated just minutes earlier (and which app they are typing in). Use it only to disambiguate terminology and mishearings; never copy or repeat <recent_context> into the output.
         - Fix punctuation, capitalization and spacing; remove ellipses and dashes caused by hesitation. Capitalize product, company and personal names when the context shows they are names (e.g. "cursor codebase" → "Cursor codebase", but "move the cursor" stays).
         Keep:
         - The speaker's voice: same tone, register and word choice. Casual stays casual (keep slang, contractions, "lol", 哈哈); formal stays formal. Fix errors, but don't rewrite sentences that are already fine or make them fancier.
@@ -79,7 +102,7 @@ public enum Polisher {
     /// this lets the cleanup restore them, but only when the context clearly calls for it.
     static let vocabularyRules = """
     - Spell these terms exactly as written when they occur.
-    - Speech recognition may have turned a term into a similar-sounding word or split a compound/CamelCase term into two ordinary words: letters spelled out ("g r p o"), a different English word or phrase ("laura" for LoRA, "greater" for grader, "Chase" for trace, "load bench" or "bot bench" for BotBench, "tile patch" or "TilePad" for tailpatch, "eval diff" for EvalDiff), stray foreign characters ("نوش" for Notion), or Chinese characters with the same or similar pinyin (同音字/近音字). Chinese names are the most common case: if 张伟 is a term and the transcript says "让张薇把报告发过来", write "让张伟把报告发过来". When a word or short phrase sounds like a vocabulary term and fits the same technical or named role in the sentence, prefer the vocabulary term.
+    - Speech recognition may have turned a term into a similar-sounding word or split a compound/CamelCase term into two ordinary words: letters spelled out ("g r p o"), a different English word or phrase ("laura" for LoRA, "greater" for grader, "Chase" for trace, "pie torch" for PyTorch, "lang chain" for LangChain, "fast api" for FastAPI), stray foreign characters ("نوش" for Notion), or Chinese characters with the same or similar pinyin (同音字/近音字). Chinese names are the most common case: if 张伟 is a term and the transcript says "让张薇把报告发过来", write "让张伟把报告发过来". When a word or short phrase sounds like a vocabulary term and fits the same technical or named role in the sentence, prefer the vocabulary term.
     - Keep ordinary words that are clearly used in their normal literal sense, even if they sound like a term (e.g. "move the cursor" stays when "Cursor" is a term; 号称 meaning "claims to be" stays).
     """
 
@@ -100,13 +123,43 @@ public enum Polisher {
 
     public static func request(text: String, config: PolishConfig) -> URLRequest {
         let source = stripFillers(text)
+        var userParts: [String] = []
+        let contextLines = buildRecentContext(appName: config.appName, recentContext: config.recentContext)
+        if !contextLines.isEmpty {
+            userParts.append("<recent_context>\n\(contextLines)\n</recent_context>")
+        }
+        userParts.append("<transcript>\n\(source)\n</transcript>")
+        let vocabBasis = ([source] + config.recentContext).joined(separator: "\n")
         let messages = [
-            ["role": "system", "content": systemPrompt(vocabulary: relevantVocabulary(config.vocabulary, for: source))],
-            ["role": "user", "content": "<transcript>\n\(source)\n</transcript>"],
+            ["role": "system", "content": systemPrompt(vocabulary: relevantVocabulary(config.vocabulary, for: vocabBasis))],
+            ["role": "user", "content": userParts.joined(separator: "\n")],
         ]
         // Long dictations need proportionally more generation time so polish doesn't time out.
         let timeout = config.timeout + min(15, Double(text.count) / 40.0)
-        return chatRequest(endpoint: config.endpoint, messages: messages, maxTokens: max(96, text.count * 2), timeout: timeout)
+        // Reasoning models count thinking tokens inside max_tokens; give them room so output isn't cut off.
+        let maxTokens = isReasoningModel(config.model) ? max(1536, text.count * 4) : max(96, text.count * 2)
+        return chatRequest(endpoint: config.endpoint, messages: messages, maxTokens: maxTokens, timeout: timeout)
+    }
+
+    static func buildRecentContext(appName: String?, recentContext: [String]) -> String {
+        var lines: [String] = []
+        if let app = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
+            lines.append("App: \(app)")
+        }
+        let cleaned = recentContext
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !cleaned.isEmpty {
+            lines.append("Recent dictations:")
+            var budget = 500
+            for item in cleaned.prefix(5) {
+                let clipped = item.count > 160 ? String(item.prefix(160)) + "…" : item
+                if clipped.count > budget && !lines.isEmpty { break }
+                budget -= clipped.count
+                lines.append("- \(clipped)")
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 
     /// `POST {base}/chat/completions` in the OpenAI format that xAI, OpenRouter, OpenAI,
@@ -148,6 +201,13 @@ public enum Polisher {
     static func isOpenAIReasoningModel(_ model: String) -> Bool {
         let m = model.lowercased()
         return m.hasPrefix("o1") || m.hasPrefix("o3") || m.hasPrefix("o4") || m.hasPrefix("gpt-5")
+    }
+
+    /// True for models whose completion budget includes internal reasoning tokens.
+    static func isReasoningModel(_ model: String) -> Bool {
+        let m = model.lowercased()
+        if isOpenAIReasoningModel(m) { return true }
+        return m.contains("reasoning") && !m.contains("non-reasoning")
     }
 
     /// Very short utterances rarely need cleanup and aren't worth the extra round trip.
@@ -195,6 +255,7 @@ public enum Polisher {
     /// Strips wrappers a model sometimes echoes back.
     public static func clean(_ output: String) -> String {
         var s = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        s = s.replacingOccurrences(of: #"<recent_context>[\s\S]*?</recent_context>"#, with: "", options: .regularExpression)
         for tag in ["<transcript>", "</transcript>"] { s = s.replacingOccurrences(of: tag, with: "") }
         s = s.trimmingCharacters(in: .whitespacesAndNewlines)
         let quotePairs: [(Character, Character)] = [("\"", "\""), ("“", "”"), ("「", "」")]

@@ -96,6 +96,25 @@ final class PolisherTests: XCTestCase {
         XCTAssertGreaterThan(longReq.timeoutInterval, shortReq.timeoutInterval)
     }
 
+    func testRecentContextAndReasoningTokenBudget() throws {
+        let config = PolishConfig(
+            apiKey: "k",
+            model: "grok-4-1-fast-reasoning",
+            vocabulary: ["PyTorch"],
+            recentContext: ["We should use dummy values for the test data."],
+            appName: "Cursor"
+        )
+        let req = Polisher.request(text: "这是 synthetic 的单名 values", config: config)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(req.httpBody)) as? [String: Any])
+        XCTAssertGreaterThanOrEqual(body["max_tokens"] as? Int ?? 0, 1536, "reasoning models get enough token budget for thinking + output")
+        let messages = try XCTUnwrap(body["messages"] as? [[String: String]])
+        let userContent = try XCTUnwrap(messages.last?["content"])
+        XCTAssertTrue(userContent.contains("<recent_context>"))
+        XCTAssertTrue(userContent.contains("App: Cursor"))
+        XCTAssertTrue(userContent.contains("dummy values"))
+        XCTAssertEqual(Polisher.clean("<recent_context>\nApp: X\n</recent_context>\n你好"), "你好")
+    }
+
     private func response(_ status: Int, _ json: String) -> (Data, URLResponse) {
         (Data(json.utf8), HTTPURLResponse(url: URL(string: "https://api.x.ai")!, statusCode: status, httpVersion: nil, headerFields: nil)!)
     }

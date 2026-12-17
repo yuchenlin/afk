@@ -28,20 +28,23 @@ public enum APIErrorBody {
 /// `POST {base}/audio/transcriptions` (OpenAI format), used for OpenRouter, OpenAI, and
 /// local OpenAI-compatible servers. Not streaming: the whole recording is sent at the end.
 public enum OpenAITranscriber {
-    /// Whisper-style prompts are capped at ~224 tokens; a short term list fits comfortably.
-    static let maxPromptTerms = 40
+    /// Whisper-style prompts are capped at ~224 tokens; LLM-backed local/cloud endpoints
+    /// (Qwen3-ASR, gpt-4o-transcribe, etc.) handle much larger term lists.
+    static let maxWhisperPromptTerms = 40
+    static let maxPromptTerms = 200
 
     public static func request(pcm: Data, endpoint: Endpoint, vocabulary: [String]) -> URLRequest? {
         guard let url = endpoint.url("/audio/transcriptions") else { return nil }
         let boundary = "afk-\(UUID().uuidString)"
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 25
+        request.timeoutInterval = 30
         endpoint.authorize(&request)
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 
         var fields = [("model", endpoint.model), ("response_format", "json")]
-        let terms = vocabulary.prefix(maxPromptTerms)
+        let limit = endpoint.provider == .whisper ? maxWhisperPromptTerms : maxPromptTerms
+        let terms = vocabulary.prefix(limit)
         if !terms.isEmpty { fields.append(("prompt", terms.joined(separator: ", "))) }
 
         var body = Data()

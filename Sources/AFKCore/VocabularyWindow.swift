@@ -69,7 +69,7 @@ private struct VocabularyEditorView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Custom Vocabulary")
                 .font(.headline)
-            Text("One word or phrase per line: names, product terms, jargon (e.g. GRPO, BotBench, 宇辰). Optional mishearing aliases: `BotBench = load bench, bot bench`. The first \(LexiconStore.maxKeyTerms) terms go to Grok STT (API limit); up to \(LexiconStore.maxPolishTerms) terms and all aliases are used by Polish. Lines starting with # are comments. Syncs with iPhone via iCloud.")
+            Text("One word or phrase per line: names, product terms, jargon (e.g. GRPO, PyTorch, 宇辰). Optional mishearing aliases: `PyTorch = pie torch, buy torch`. The first \(LexiconStore.maxKeyTerms) terms go to Grok STT (API limit); up to \(LexiconStore.maxPolishTerms) terms and all aliases are used by Polish. Lines starting with # are comments. Syncs with iPhone via iCloud.")
                 .font(.callout)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
