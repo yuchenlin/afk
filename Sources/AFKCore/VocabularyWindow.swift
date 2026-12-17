@@ -69,7 +69,7 @@ private struct VocabularyEditorView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Custom Vocabulary")
                 .font(.headline)
-            Text("One word or phrase per line: names, product terms, jargon (e.g. GRPO, Hotshot, 宇辰). AFK sends them to Grok as key terms so they're recognized and spelled exactly as written. Lines starting with # are comments. Syncs with iPhone via iCloud (same Apple ID); last save wins for the whole list.")
+            Text("One word or phrase per line: names, product terms, jargon (e.g. GRPO, BotBench, 宇辰). Optional mishearing aliases: `BotBench = load bench, bot bench`. The first \(LexiconStore.maxKeyTerms) terms go to Grok STT (API limit); up to \(LexiconStore.maxPolishTerms) terms and all aliases are used by Polish. Lines starting with # are comments. Syncs with iPhone via iCloud.")
                 .font(.callout)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -79,16 +79,17 @@ private struct VocabularyEditorView: View {
                 .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.secondary.opacity(0.3)))
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(lexicon.keyTermsForStt.count) / \(LexiconStore.maxKeyTerms) terms")
+                let aliasNote = lexicon.replacements.isEmpty ? "" : " · \(lexicon.replacements.count) alias rules"
+                Text("\(lexicon.terms.count) terms (first \(lexicon.keyTermsForStt.count)/\(LexiconStore.maxKeyTerms) → STT · \(lexicon.termsForPolish.count)/\(LexiconStore.maxPolishTerms) → Polish\(aliasNote))")
                     .monospacedDigit()
                 if !lexicon.tooLongTerms.isEmpty {
-                    Text("Over \(LexiconStore.maxTermLength) characters, not sent: \(lexicon.tooLongTerms.joined(separator: ", "))")
+                    Text("Over \(LexiconStore.maxTermLength) characters, skipped for STT: \(lexicon.tooLongTerms.joined(separator: ", "))")
                         .foregroundColor(.orange)
                         .lineLimit(2)
                 }
                 if lexicon.overLimitCount > 0 {
-                    Text("\(lexicon.overLimitCount) term(s) past the first \(LexiconStore.maxKeyTerms) are not sent")
-                        .foregroundColor(.orange)
+                    Text("\(lexicon.overLimitCount) term(s) past the first \(LexiconStore.maxKeyTerms) are used by Polish only (xAI STT caps key terms at \(LexiconStore.maxKeyTerms))")
+                        .foregroundColor(.secondary)
                 }
                 if let error = model.error {
                     Text(error).foregroundColor(.red)

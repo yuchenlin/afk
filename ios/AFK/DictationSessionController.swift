@@ -540,7 +540,7 @@ final class DictationSessionController: ObservableObject {
             }
             let lexicon = IOSVocabulary.load()
             grok.keyterms = lexicon.keyTermsForStt
-            polisher.vocabulary = lexicon.keyTermsForStt
+            polisher.vocabulary = lexicon.termsForPolish
             let speech: SpeechTranscribing = useMock ? mock : grok
             var text = try await speech.transcribe(
                 pcm16: pcm,
@@ -548,12 +548,13 @@ final class DictationSessionController: ObservableObject {
                 model: settings.speechModel,
                 apiKey: apiKey
             )
+            text = lexicon.applyReplacements(to: text)
             if settings.polishEnabled, !useMock, apiKey != nil {
                 setStatus("Polishing…")
                 let polish: TextPolishing = polisher
                 if let polished = try? await polish.polish(text, model: settings.polishModel, apiKey: apiKey),
                    !polished.isEmpty {
-                    text = polished
+                    text = lexicon.applyReplacements(to: polished)
                 }
             } else if settings.polishEnabled, useMock {
                 text = (try? await mock.polish(text, model: settings.polishModel, apiKey: nil)) ?? text

@@ -76,8 +76,8 @@ public final class SimplePolisher: TextPolishing, @unchecked Sendable {
             prompt += "\n\nThe speaker's vocabulary: " + vocabulary.joined(separator: ", ") + ".\n"
             prompt += """
             - Spell these terms exactly as written when they occur.
-            - Speech recognition may have turned a term into a similar-sounding word: letters spelled out ("g r p o"), a different English word ("laura" for LoRA, "greater" for grader, "Chase" for trace), stray foreign characters ("نوش" for Notion), or Chinese characters with the same or similar pinyin (同音字/近音字). When a word sounds like a term and fits the same role in the sentence, replace it with the term.
-            - Keep ordinary words that are used in their normal sense, even if they sound like a term (e.g. "move the cursor" stays when "Cursor" is a term).
+            - Speech recognition may have turned a term into a similar-sounding word or split a compound/CamelCase term into two ordinary words: letters spelled out ("g r p o"), a different English word or phrase ("laura" for LoRA, "greater" for grader, "Chase" for trace, "load bench" or "bot bench" for BotBench, "tile patch" or "TilePad" for tailpatch, "eval diff" for EvalDiff), stray foreign characters ("نوش" for Notion), or Chinese characters with the same or similar pinyin (同音字/近音字). When a word or short phrase sounds like a vocabulary term and fits the same technical or named role in the sentence, prefer the vocabulary term.
+            - Keep ordinary words that are clearly used in their normal sense, even if they sound like a term (e.g. "move the cursor" stays when "Cursor" is a term).
             """
         }
         return prompt

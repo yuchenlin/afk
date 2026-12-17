@@ -12,6 +12,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let recorder = AudioRecorder()
     private let overlay = ListeningOverlay()
     private var lexicon = VocabularyStore.load()
+    private var lexiconModifiedAt = VocabularyStore.modificationDate()
     private let vocabularyWindow = VocabularyWindowController()
     private let history = HistoryStore()
     private let settingsWindow = SettingsWindowController()
@@ -282,6 +283,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             return "Microphone is off for AFK — open System Settings from the menu"
         }
 
+        reloadLexiconIfChangedOnDisk()
         let session: SpeechSession
         if endpoint.provider == .xai {
             var sttConfig = GrokSttConfig(apiKey: endpoint.apiKey ?? "", keyterms: lexicon.keyTermsForStt)
@@ -417,16 +419,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if case .success = result { setApiProblem(nil) }
         switch result {
         case let .success(text) where !text.isEmpty:
-            guard settings.outputStyle == .polished, Polisher.shouldPolish(text) else {
-                finalize(text, raw: nil, paste: paste, record: record, duration: duration)
+            let withAliases = lexicon.applyReplacements(to: text)
+            guard settings.outputStyle == .polished, Polisher.shouldPolish(withAliases) else {
+                finalize(withAliases, raw: withAliases == text ? nil : text, paste: paste, record: record, duration: duration)
                 return
             }
             if let until = polishPausedUntil, until > Date() {
-                finalize(text, raw: nil, paste: paste, record: record, duration: duration,
+                finalize(withAliases, raw: withAliases == text ? nil : text, paste: paste, record: record, duration: duration,
                          fallbackReason: polishProblem ?? "polish unavailable")
                 return
             }
-            polish(text, paste: paste, record: record, duration: duration)
+            polish(raw: text, prepared: withAliases, paste: paste, record: record, duration: duration)
         case .success:
             overlay.showNotice("Didn't catch any speech — try again", symbol: "mic.slash.fill")
         case let .failure(error):
@@ -475,9 +478,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         overlay.showDone("Settings saved — used from the next recording")
     }
 
-    private func polish(_ raw: String, paste: Bool, record: Bool, duration: TimeInterval?) {
+    private func polish(raw: String, prepared: String, paste: Bool, record: Bool, duration: TimeInterval?) {
         guard case let .success(endpoint) = Endpoint.current(for: .polish) else {
-            let stripped = Polisher.stripFillers(raw)
+            let stripped = lexicon.applyReplacements(to: Polisher.stripFillers(prepared))
             finalize(stripped, raw: stripped == raw ? nil : raw, paste: paste, record: record, duration: duration,
                      fallbackReason: "polish provider not set up (see Settings)")
             return
@@ -485,15 +488,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         overlay.showPolishing()
         let id = UUID()
         pendingResultID = id
-        let config = PolishConfig(endpoint: endpoint, vocabulary: lexicon.keyTermsForStt)
-        Polisher.polish(raw, config: config) { [weak self] result in
+        let activeLexicon = lexicon
+        let config = PolishConfig(endpoint: endpoint, vocabulary: activeLexicon.termsForPolish)
+        Polisher.polish(prepared, config: config) { [weak self] result in
             guard let self, self.pendingResultID == id else { return }
             self.pendingResultID = nil
             switch result {
             case let .success(polished):
                 self.polishProblem = nil
                 self.polishPausedUntil = nil
-                self.finalize(polished, raw: polished == raw ? nil : raw, paste: paste, record: record, duration: duration)
+                let final = activeLexicon.applyReplacements(to: polished)
+                self.finalize(final, raw: final == raw ? nil : raw, paste: paste, record: record, duration: duration)
             case let .failure(error):
                 let reason = error.localizedDescription
                 if case PolishError.permissionDenied = error {
@@ -501,7 +506,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     self.polishPausedUntil = Date().addingTimeInterval(300)
                     self.refreshOutputMenu()
                 }
-                let stripped = Polisher.stripFillers(raw)
+                let stripped = activeLexicon.applyReplacements(to: Polisher.stripFillers(prepared))
                 self.finalize(stripped, raw: stripped == raw ? nil : raw, paste: paste, record: record, duration: duration,
                               fallbackReason: "polish failed: \(reason)")
             }
@@ -943,7 +948,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func refreshVocabularyMenu() {
-        vocabularyItem.title = "Vocabulary… (\(lexicon.keyTermsForStt.count) terms)"
+        vocabularyItem.title = "Vocabulary… (\(lexicon.terms.count) terms)"
     }
 
     @objc private func openVocabulary(_ sender: NSMenuItem?) {
@@ -952,20 +957,35 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func vocabularySaved(_ newLexicon: LexiconStore) {
         lexicon = newLexicon
+        lexiconModifiedAt = VocabularyStore.modificationDate()
         refreshVocabularyMenu()
-        sttLog.info("vocabulary saved: \(newLexicon.keyTermsForStt.count, privacy: .public) key terms")
-        overlay.showDone("Vocabulary saved: \(newLexicon.keyTermsForStt.count) terms, used from the next recording")
+        sttLog.info("vocabulary saved: \(newLexicon.terms.count, privacy: .public) terms (\(newLexicon.keyTermsForStt.count, privacy: .public) STT, \(newLexicon.replacements.count, privacy: .public) aliases)")
+        overlay.showDone("Vocabulary saved: \(newLexicon.terms.count) terms, used from the next recording")
+    }
+
+    /// Hot-reloads `lexicon.txt` if modified externally (e.g. by a script or editor).
+    private func reloadLexiconIfChangedOnDisk() {
+        let mtime = VocabularyStore.modificationDate()
+        guard mtime != lexiconModifiedAt else { return }
+        lexiconModifiedAt = mtime
+        let loaded = VocabularyStore.load()
+        if loaded != lexicon {
+            lexicon = loaded
+            refreshVocabularyMenu()
+            sttLog.info("vocabulary hot-reloaded from disk: \(loaded.terms.count, privacy: .public) terms (\(loaded.keyTermsForStt.count, privacy: .public) STT, \(loaded.replacements.count, privacy: .public) aliases)")
+        }
     }
 
     /// Pull iCloud KVS vocabulary when newer than local (last-writer-wins on whole text).
     private func syncVocabularyFromiCloud() {
         let changed = VocabularyStore.pullFromiCloudIfNewer()
         let loaded = VocabularyStore.load()
+        lexiconModifiedAt = VocabularyStore.modificationDate()
         if changed || loaded != lexicon {
             lexicon = loaded
             refreshVocabularyMenu()
             if changed {
-                sttLog.info("vocabulary pulled from iCloud: \(loaded.keyTermsForStt.count, privacy: .public) key terms")
+                sttLog.info("vocabulary pulled from iCloud: \(loaded.terms.count, privacy: .public) terms")
             }
         }
     }
@@ -1105,6 +1125,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     public func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === statusItem.menu || menu === microphoneItem.submenu { refreshMicrophoneMenu() }
         if menu === statusItem.menu {
+            reloadLexiconIfChangedOnDisk()
             refreshHistoryMenu()
             refreshPermissionMenuItems()
         }

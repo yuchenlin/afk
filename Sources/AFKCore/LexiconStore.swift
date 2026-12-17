@@ -1,41 +1,111 @@
 import Foundation
 
 public struct LexiconStore: Sendable, Equatable {
-    /// xAI STT limits: at most 100 key terms per request, each up to 50 characters.
+    /// xAI `/v1/stt` hard server limit: at most 100 key terms per request, each up to 50 characters.
     public static let maxKeyTerms = 100
     public static let maxTermLength = 50
+    /// LLM polish has no 100-term API cap; pass up to 500 terms so larger vocabularies still work.
+    public static let maxPolishTerms = 500
+
+    /// Deterministic mishearing → canonical term rule (from `Term = alias1, alias2` lines).
+    public struct Replacement: Sendable, Equatable {
+        public let pattern: String
+        public let replacement: String
+
+        public init(pattern: String, replacement: String) {
+            self.pattern = pattern
+            self.replacement = replacement
+        }
+    }
 
     public var terms: [String]
+    public var replacements: [Replacement]
 
-    public init(terms: [String] = []) {
-        self.terms = Self.normalize(terms)
+    public init(terms: [String] = [], replacements: [Replacement] = []) {
+        let parsed = Self.parse(lines: terms)
+        self.terms = parsed.terms
+        self.replacements = Self.mergeReplacements(parsed.replacements + replacements)
     }
 
     public init(from text: String) {
         self.init(terms: text.split(whereSeparator: \.isNewline).map(String.init))
     }
 
-    /// Terms the API rejects for length; these are left out of requests.
+    /// Terms the STT API rejects for length; these are left out of STT requests.
     public var tooLongTerms: [String] { terms.filter { $0.count > Self.maxTermLength } }
 
+    /// First 100 valid terms sent to xAI STT (`/v1/stt` rejects >100 with HTTP 400).
     public var keyTermsForStt: [String] {
         Array(terms.filter { $0.count <= Self.maxTermLength }.prefix(Self.maxKeyTerms))
     }
 
-    /// Valid terms beyond the per-request limit, which are not sent.
+    /// Full vocabulary passed to LLM Polish (not limited by xAI STT's 100-keyterm cap).
+    public var termsForPolish: [String] {
+        Array(terms.prefix(Self.maxPolishTerms))
+    }
+
+    /// Valid terms beyond the STT per-request limit (still used by Polish and alias rules).
     public var overLimitCount: Int {
         max(0, terms.count - tooLongTerms.count - Self.maxKeyTerms)
     }
 
-    private static func normalize(_ terms: [String]) -> [String] {
+    /// Applies explicit `Term = mishear1, mishear2` replacements deterministically
+    /// (longest pattern first, case-insensitive, respecting ASCII word boundaries).
+    public func applyReplacements(to text: String) -> String {
+        guard !replacements.isEmpty, !text.isEmpty else { return text }
+        var result = text
+        for rule in replacements {
+            let escaped = NSRegularExpression.escapedPattern(for: rule.pattern)
+            let startsASCII = rule.pattern.first.map { $0.isASCII && ($0.isLetter || $0.isNumber) } ?? false
+            let endsASCII = rule.pattern.last.map { $0.isASCII && ($0.isLetter || $0.isNumber) } ?? false
+            let prefix = startsASCII ? "(?<![A-Za-z0-9])" : ""
+            let suffix = endsASCII ? "(?![A-Za-z0-9])" : ""
+            let regex = prefix + escaped + suffix
+            let template = NSRegularExpression.escapedTemplate(for: rule.replacement)
+            result = result.replacingOccurrences(
+                of: regex,
+                with: template,
+                options: [.regularExpression, .caseInsensitive]
+            )
+        }
+        return result
+    }
+
+    private static func parse(lines: [String]) -> (terms: [String], replacements: [Replacement]) {
         var seen = Set<String>()
         var out: [String] = []
-        for raw in terms {
-            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if t.isEmpty || t.hasPrefix("#") { continue }
-            if seen.insert(t.lowercased()).inserted { out.append(t) }
+        var rules: [Replacement] = []
+        for raw in lines {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let term: String
+            if let eq = trimmed.firstIndex(of: "=") {
+                let left = trimmed[..<eq].trimmingCharacters(in: .whitespacesAndNewlines)
+                let right = trimmed[trimmed.index(after: eq)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !left.isEmpty else { continue }
+                term = left
+                for part in right.split(whereSeparator: { $0 == "," || $0 == "，" || $0 == "|" }) {
+                    let alias = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !alias.isEmpty && alias.lowercased() != term.lowercased() {
+                        rules.append(Replacement(pattern: alias, replacement: term))
+                    }
+                }
+            } else {
+                term = trimmed
+            }
+            if seen.insert(term.lowercased()).inserted { out.append(term) }
         }
-        return out
+        return (out, mergeReplacements(rules))
+    }
+
+    private static func mergeReplacements(_ rules: [Replacement]) -> [Replacement] {
+        var seen = Set<String>()
+        var unique: [Replacement] = []
+        for rule in rules {
+            let key = rule.pattern.lowercased()
+            if seen.insert(key).inserted { unique.append(rule) }
+        }
+        return unique.sorted { $0.pattern.count > $1.pattern.count }
     }
 }
 
@@ -73,6 +143,11 @@ public enum VocabularyStore {
 
     public static func load(fileURL: URL = userFileURL) -> LexiconStore {
         LexiconStore(from: loadText(fileURL: fileURL))
+    }
+
+    /// File modification date on disk, used to hot-reload external edits to `lexicon.txt`.
+    public static func modificationDate(fileURL: URL = userFileURL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.modificationDate] as? Date
     }
 
     /// Writes local Application Support and pushes to iCloud KVS when available.
