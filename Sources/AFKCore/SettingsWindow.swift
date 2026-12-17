@@ -213,7 +213,10 @@ private struct SettingsView: View {
 
             Spacer(minLength: 0)
             HStack {
-                Text("Keys are saved only on this Mac, readable by your user.").font(.caption).foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Keys are saved only on this Mac, readable by your user.").font(.caption).foregroundColor(.secondary)
+                    Text(AppVersion.current.menuTitle).font(.caption2).foregroundColor(.secondary)
+                }
                 Spacer()
                 Button("Cancel", action: model.cancel).keyboardShortcut(.cancelAction)
                 Button("Save", action: model.save)

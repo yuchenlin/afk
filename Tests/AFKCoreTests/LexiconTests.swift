@@ -7,8 +7,11 @@ final class LexiconTests: XCTestCase {
         # comment
         LoRA
         Grok
+        grok
+        Xianying
+        xianying
         """
-        XCTAssertEqual(LexiconStore(from: text).terms, ["LoRA", "Grok"])
+        XCTAssertEqual(LexiconStore(from: text).terms, ["LoRA", "Grok", "Xianying"], "case-insensitive dedup keeps first casing")
     }
 }
 

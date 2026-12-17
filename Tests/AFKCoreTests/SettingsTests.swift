@@ -24,6 +24,25 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(ApiKeyStore.masked("short"), "•••••")
     }
 
+    func testAppVersionFormatting() {
+        let full = AppVersion(
+            infoDictionary: [
+                "CFBundleShortVersionString": "0.1.3",
+                "CFBundleVersion": "5",
+                "AFKGitCommit": "ca8ed80-dirty",
+                "AFKBuildTime": "2026-12-17 01:55",
+            ],
+            bundlePath: "/Applications/AFK.app"
+        )
+        XCTAssertEqual(full.menuTitle, "Version 0.1.3 (5) · ca8ed80-dirty · 2026-12-17 01:55")
+        XCTAssertTrue(full.detail.contains("Commit: ca8ed80-dirty"))
+        XCTAssertTrue(full.detail.contains("Built: 2026-12-17 01:55"))
+        XCTAssertTrue(full.detail.contains("App: /Applications/AFK.app"))
+
+        let minimal = AppVersion(infoDictionary: ["CFBundleShortVersionString": "0.1.3", "CFBundleVersion": "5"])
+        XCTAssertEqual(minimal.menuTitle, "Version 0.1.3 (5)")
+    }
+
     func testModelSettingsOverridesAndDefaults() throws {
         let suite = "afk.tests.\(UUID().uuidString)"
         let d = try XCTUnwrap(UserDefaults(suiteName: suite))

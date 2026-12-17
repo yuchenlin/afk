@@ -33,7 +33,7 @@ public struct LexiconStore: Sendable, Equatable {
         for raw in terms {
             let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if t.isEmpty || t.hasPrefix("#") { continue }
-            if seen.insert(t).inserted { out.append(t) }
+            if seen.insert(t.lowercased()).inserted { out.append(t) }
         }
         return out
     }

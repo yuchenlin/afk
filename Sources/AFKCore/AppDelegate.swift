@@ -23,6 +23,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let minimumHold: TimeInterval = 0.15
     /// Hands-free mode: presses shorter than this start hands-free; longer ones act as push-to-talk.
     private let handsFreeTapLimit: TimeInterval = 0.5
+    /// Brief post-release capture window so the final syllable and in-flight audio buffers aren't clipped.
+    private let tailCaptureDelay: TimeInterval = 0.18
     private let recordingTimeout: TimeInterval = 10
 
     private enum Capture {
@@ -55,6 +57,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var apiProblem: String?
     /// Identifies the utterance awaiting a result; stale results and the watchdog check it.
     private var pendingResultID: UUID?
+    private var tailFinishWork: DispatchWorkItem?
     private var copyLastItem: NSMenuItem!
     private var recordingTimeoutWork: DispatchWorkItem?
     private var permissionTimer: Timer?
@@ -83,6 +86,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        sttLog.info("AFK launched: \(AppVersion.current.menuTitle, privacy: .public) (\(Bundle.main.bundlePath, privacy: .public))")
         setupStatusItem()
         if case let .failure(problem) = Endpoint.current(for: .speech) { setApiProblem(problem.localizedDescription) }
         promptAccessibilityIfNeeded()
@@ -103,11 +107,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             AVCaptureDevice.requestAccess(for: .audio) { [self] granted in
                 DispatchQueue.main.async {
                     self.refreshPermissionMenuItems()
-                    if !granted {
+                    if granted {
+                        self.warmMicrophone()
+                    } else {
                         self.showMicrophoneAlert()
                     }
                 }
             }
+        } else if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+            warmMicrophone()
         }
         refreshPermissionMenuItems()
         runSelfTestIfRequested()
@@ -175,7 +183,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         guard enabled, !isRecordingShortcut else { return }
         if capture == .handsFree {
             ignoreNextRelease = true
-            stopCapture(finish: true)
+            stopCapture(finish: true, tail: tailCaptureDelay)
             return
         }
         guard capture == nil, pendingResultID == nil else { return }
@@ -221,7 +229,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             overlay.hide()
             keyMonitor.replay(hotkey)
         default:
-            stopCapture(finish: true)
+            stopCapture(finish: true, tail: tailCaptureDelay)
         }
     }
 
@@ -287,7 +295,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             self.overlay.updateTranscript(text)
             self.pauseDetector?.transcriptChanged(to: text, at: Date())
         }
-        session.start()
+        // Open the mic before the socket. Speech during the handshake stays buffered,
+        // instead of being lost while the engine is still starting.
         do {
             try recorder.start(
                 device: selectedInputDevice(),
@@ -300,6 +309,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             session.cancel()
             return "Microphone error: \(error.localizedDescription)"
         }
+        session.start()
         self.session = session
         capture = kind
         warmUpPolishModelIfLocal()
@@ -313,40 +323,80 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     /// Ends the current recording; `finish` transcribes and pastes (unless a CLI self-test).
-    private func stopCapture(finish: Bool) {
+    /// A short `tail` keeps the mic open briefly after manual key-up so the last syllable and
+    /// in-flight audio buffers are not clipped.
+    private func stopCapture(finish: Bool, tail: TimeInterval = 0) {
+        if !finish, let work = tailFinishWork {
+            work.cancel()
+            tailFinishWork = nil
+            pendingResultID = nil
+            recorder.stop()
+            refreshIdleTitle()
+            let pendingSession = self.session
+            self.session = nil
+            pendingSession?.cancel()
+        }
         guard capture != nil else { return }
         capture = nil
         pauseTimer?.invalidate()
         pauseTimer = nil
         pauseDetector = nil
         keyMonitor.interceptsEscape = false
-        recorder.stop()
-        refreshIdleTitle()
-        let session = self.session
-        self.session = nil
-        guard finish, let session else {
-            session?.cancel()
+
+        guard finish, let session = self.session else {
+            recorder.stop()
+            refreshIdleTitle()
+            let s = self.session
+            self.session = nil
+            s?.cancel()
             return
         }
+
+        let isSelfTest = captureIsSelfTest
         let duration = captureStartedAt.map { Date().timeIntervalSince($0) }
-        finishUtterance(
-            session,
-            paste: !captureIsSelfTest,
-            record: !captureIsSelfTest,
-            duration: duration
-        )
+        let resultID = UUID()
+        pendingResultID = resultID
+        overlay.showTranscribing()
+
+        let finalizeCapture: @MainActor () -> Void = { [weak self] in
+            guard let self, self.pendingResultID == resultID else { return }
+            self.tailFinishWork = nil
+            self.recorder.stop()
+            self.refreshIdleTitle()
+            self.session = nil
+            self.finishUtterance(
+                session,
+                resultID: resultID,
+                paste: !isSelfTest,
+                record: !isSelfTest,
+                duration: duration
+            )
+        }
+
+        if tail > 0 {
+            let work = DispatchWorkItem {
+                Task { @MainActor in finalizeCapture() }
+            }
+            tailFinishWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + tail, execute: work)
+        } else {
+            finalizeCapture()
+        }
     }
 
-    private func finishUtterance(_ session: SpeechSession, paste: Bool, record: Bool, duration: TimeInterval?) {
-        overlay.showTranscribing()
-        let id = UUID()
-        pendingResultID = id
-        session.finish(timeout: 4) { [weak self] result in
+    private func finishUtterance(
+        _ session: SpeechSession,
+        resultID id: UUID,
+        paste: Bool,
+        record: Bool,
+        duration: TimeInterval?
+    ) {
+        session.finish(timeout: 6) { [weak self] result in
             guard let self, self.pendingResultID == id else { return }
             self.pendingResultID = nil
             self.deliver(result, paste: paste, record: record, duration: duration)
         }
-        // The session falls back to batch after 4s and batch times out after 20s.
+        // The session falls back to batch after 6s and batch times out after 20s.
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
             guard let self, self.pendingResultID == id else { return }
             self.pendingResultID = nil
@@ -427,7 +477,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func polish(_ raw: String, paste: Bool, record: Bool, duration: TimeInterval?) {
         guard case let .success(endpoint) = Endpoint.current(for: .polish) else {
-            finalize(raw, raw: nil, paste: paste, record: record, duration: duration,
+            let stripped = Polisher.stripFillers(raw)
+            finalize(stripped, raw: stripped == raw ? nil : raw, paste: paste, record: record, duration: duration,
                      fallbackReason: "polish provider not set up (see Settings)")
             return
         }
@@ -450,7 +501,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     self.polishPausedUntil = Date().addingTimeInterval(300)
                     self.refreshOutputMenu()
                 }
-                self.finalize(raw, raw: nil, paste: paste, record: record, duration: duration,
+                let stripped = Polisher.stripFillers(raw)
+                self.finalize(stripped, raw: stripped == raw ? nil : raw, paste: paste, record: record, duration: duration,
                               fallbackReason: "polish failed: \(reason)")
             }
         }
@@ -682,6 +734,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        menu.addItem(NSMenuItem.separator())
+
+        let appVersion = AppVersion.current
+        let versionItem = NSMenuItem(title: appVersion.menuTitle, action: nil, keyEquivalent: "")
+        versionItem.isEnabled = false
+        versionItem.toolTip = appVersion.detail
+        menu.addItem(versionItem)
+
         let quit = NSMenuItem(
             title: "Quit AFK",
             action: #selector(NSApplication.terminate(_:)),
@@ -806,6 +866,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         guard let submenu = microphoneItem.submenu else { return }
         submenu.removeAllItems()
+        let modeItem = NSMenuItem(
+            title: "Mic Mode: \(Self.microphoneModeName)…",
+            action: #selector(showMicrophoneMode(_:)),
+            keyEquivalent: ""
+        )
+        modeItem.target = self
+        modeItem.toolTip = "Opens the macOS Mic Mode control. Voice Isolation is the voice-enhancing mode. It sticks for AFK once you pick it. Wide Spectrum keeps the room; Standard is milder processing."
+        submenu.addItem(modeItem)
+        submenu.addItem(NSMenuItem.separator())
         let defaultItem = NSMenuItem(
             title: "System Default" + (defaultName.map { " (\($0))" } ?? ""),
             action: #selector(selectMicrophone(_:)),
@@ -942,6 +1011,53 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         refreshTalkModeMenu()
     }
 
+    /// Name of a macOS Mic Mode. Voice Isolation is the voice-enhancing one.
+    private static func microphoneModeName(_ mode: AVCaptureDevice.MicrophoneMode) -> String {
+        switch mode {
+        case .voiceIsolation: return "Voice Isolation"
+        case .wideSpectrum: return "Wide Spectrum"
+        case .standard: return "Standard"
+        @unknown default: return "Standard"
+        }
+    }
+
+    private static var microphoneModeName: String {
+        microphoneModeName(AVCaptureDevice.preferredMicrophoneMode)
+    }
+
+    /// macOS owns the mode. AFK only applies it, because voice processing is on while recording.
+    @objc private func showMicrophoneMode(_ sender: NSMenuItem) {
+        AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+    }
+
+    /// Shown once per launch when AFK is not already on Voice Isolation. The system will not
+    /// let an app select the mode itself; the choice sticks for AFK after the user picks it.
+    private var offeredVoiceIsolation = false
+
+    private func offerVoiceIsolationIfNeeded() {
+        guard !offeredVoiceIsolation else { return }
+        guard !CommandLine.arguments.contains(where: { $0.hasPrefix("--self-test") || $0.hasPrefix("--open-") }) else { return }
+        let preferred = AVCaptureDevice.preferredMicrophoneMode
+        guard preferred != .voiceIsolation else { return }
+        offeredVoiceIsolation = true
+        let name = Self.microphoneModeName(preferred)
+        overlay.showNotice(
+            "Mic mode is \(name). Choose Voice Isolation so the Mac enhances your voice.",
+            symbol: "mic.fill",
+            autoHideAfter: 5
+        )
+        AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+    }
+
+    /// Pay the microphone's first-open cost now, off the key-down path.
+    private func warmMicrophone() {
+        let device = selectedInputDevice()
+        DispatchQueue.main.async { [weak self] in
+            self?.recorder.warmUp(device: device)
+            self?.offerVoiceIsolationIfNeeded()
+        }
+    }
+
     @objc private func selectMicrophone(_ sender: NSMenuItem) {
         settings.inputDeviceUID = sender.representedObject as? String
         settings.save()
@@ -1071,7 +1187,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             AVCaptureDevice.requestAccess(for: .audio) { [self] granted in
                 DispatchQueue.main.async {
                     self.refreshPermissionMenuItems()
-                    if !granted { self.openMicrophonePane() }
+                    if granted {
+                        self.warmMicrophone()
+                    } else {
+                        self.openMicrophonePane()
+                    }
                 }
             }
         } else {

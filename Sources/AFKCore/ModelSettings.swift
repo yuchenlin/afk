@@ -1,5 +1,45 @@
 import Foundation
 
+/// Bundle version + build metadata stamped by `make build` into Info.plist.
+public struct AppVersion: Equatable, Sendable {
+    public let version: String
+    public let build: String
+    public let commit: String?
+    public let buildTime: String?
+    public let bundlePath: String?
+
+    public init(infoDictionary: [String: Any]?, bundlePath: String? = nil) {
+        self.version = (infoDictionary?["CFBundleShortVersionString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "dev"
+        self.build = (infoDictionary?["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
+        let rawCommit = (infoDictionary?["AFKGitCommit"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.commit = rawCommit?.isEmpty == false ? rawCommit : nil
+        let rawTime = (infoDictionary?["AFKBuildTime"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.buildTime = rawTime?.isEmpty == false ? rawTime : nil
+        self.bundlePath = bundlePath
+    }
+
+    public static var current: AppVersion {
+        AppVersion(infoDictionary: Bundle.main.infoDictionary, bundlePath: Bundle.main.bundlePath)
+    }
+
+    /// Compact label for the menu bar dropdown and Settings footer.
+    public var menuTitle: String {
+        var parts = ["Version \(version) (\(build))"]
+        if let commit { parts.append(commit) }
+        if let buildTime { parts.append(buildTime) }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Multi-line tooltip / diagnostic summary.
+    public var detail: String {
+        var lines = ["AFK \(version) (build \(build))"]
+        if let commit { lines.append("Commit: \(commit)") }
+        if let buildTime { lines.append("Built: \(buildTime)") }
+        if let bundlePath { lines.append("App: \(bundlePath)") }
+        return lines.joined(separator: "\n")
+    }
+}
+
 /// Model names, overridable from Settings → Advanced (stored in UserDefaults).
 public enum ModelSettings {
     public static let defaultSpeechModel = Provider.xai.defaultModel(for: .speech)

@@ -106,7 +106,7 @@ final class ProviderTests: XCTestCase {
         XCTAssertNil(gpt5["temperature"], "reasoning models reject a custom temperature")
         XCTAssertEqual(Polisher.chatRequest(endpoint: Endpoint(provider: .ollama, apiKey: nil, model: "m"), messages: [], maxTokens: 1, timeout: 1).url?.absoluteString,
                        "http://localhost:11434/v1/chat/completions")
-        XCTAssertEqual(PolishConfig(endpoint: Endpoint(provider: .ollama, apiKey: nil, model: "m")).timeout, 15, "local models get time to load")
+        XCTAssertGreaterThanOrEqual(PolishConfig(endpoint: Endpoint(provider: .ollama, apiKey: nil, model: "m")).timeout, 15, "local models get time to load")
     }
 
     /// Bodies are real responses observed from OpenRouter.

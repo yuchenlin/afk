@@ -33,6 +33,13 @@ final class GrokSttTests: XCTestCase {
         XCTAssertNil(ApiKeyStore.load(environment: [:], keyFile: { "  " }))
     }
 
+    func testStreamLeadInIsSilence() {
+        let pcm = StreamLeadIn.pcm16()
+        XCTAssertEqual(StreamLeadIn.seconds, 0.2)
+        XCTAssertEqual(pcm.count, 6_400)
+        XCTAssertTrue(pcm.allSatisfy { $0 == 0 })
+    }
+
     func testStreamingURL() throws {
         let config = GrokSttConfig(apiKey: "k", keyterms: ["LoRA", "Model Y", String(repeating: "x", count: 51)])
         let url = GrokSttSession.streamingURL(for: config)

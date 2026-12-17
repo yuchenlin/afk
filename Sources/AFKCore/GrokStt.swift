@@ -36,6 +36,16 @@ public enum GrokSttError: LocalizedError {
     }
 }
 
+/// Silence sent once, ahead of the first real samples. The streaming voice-activity
+/// gate skips audio that starts mid-syllable; a short quiet lead-in gives it an onset.
+public enum StreamLeadIn {
+    public static let seconds = 0.2
+
+    public static func pcm16(sampleRate: Int = AudioRecorder.sampleRate) -> Data {
+        Data(count: Int(Double(sampleRate) * seconds) * MemoryLayout<Int16>.size)
+    }
+}
+
 /// One push-to-talk utterance streamed to `wss://api.x.ai/v1/stt`.
 /// Audio sent before the server is ready is buffered; the full recording is kept so
 /// `finish` can fall back to the batch endpoint if the stream fails or stalls.
@@ -102,8 +112,7 @@ public final class GrokSttSession: @unchecked Sendable {
             guard !self.completed else { return }
             self.recording.append(chunk)
             if self.ready && !self.streamFailed {
-                self.bytesSent += chunk.count
-                self.task?.send(.data(chunk)) { _ in }
+                self.sendToServer(chunk)
             } else if !self.streamFailed {
                 self.pending.append(chunk)
             }
@@ -112,10 +121,10 @@ public final class GrokSttSession: @unchecked Sendable {
 
     /// Ends the utterance. `completion` runs on the main queue with the final transcript.
     public func finish(
-        timeout: TimeInterval = 4,
+        timeout: TimeInterval = 6,
         completion: @escaping @MainActor @Sendable (Result<String, Error>) -> Void
     ) {
-        queue.async {
+        queue.async { [self] in
             guard !self.completed else { return }
             self.completion = completion
             self.finishRequested = true
@@ -179,11 +188,10 @@ public final class GrokSttSession: @unchecked Sendable {
         switch event.type {
         case "transcript.created":
             ready = true
-            sttLog.info("stream: ready at \(self.elapsed, privacy: .public), flushing \(self.pending.count) buffered chunks")
-            for chunk in pending {
-                bytesSent += chunk.count
-                task?.send(.data(chunk)) { _ in }
-            }
+            let leadIn = StreamLeadIn.pcm16(sampleRate: config.sampleRate)
+            sttLog.info("stream: ready at \(self.elapsed, privacy: .public), \(leadIn.count) byte lead-in, flushing \(self.pending.count) buffered chunks")
+            sendToServer(leadIn)
+            for chunk in pending { sendToServer(chunk) }
             pending.removeAll()
             if finishRequested { sendAudioDone() }
         case "transcript.partial":
@@ -206,6 +214,12 @@ public final class GrokSttSession: @unchecked Sendable {
         default:
             break
         }
+    }
+
+    /// Lead-in silence is not part of `recording`, so a batch fallback still sends only the mic.
+    private func sendToServer(_ chunk: Data) {
+        bytesSent += chunk.count
+        task?.send(.data(chunk)) { _ in }
     }
 
     private func sendAudioDone() {

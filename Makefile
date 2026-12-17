@@ -55,6 +55,13 @@ build:
 	mkdir -p $(APP_BUNDLE)/Contents/Resources
 	cp $(BUILD_DIR)/$(APP_NAME) $(APP_BUNDLE)/Contents/MacOS/
 	cp Supporting/Info.plist $(APP_BUNDLE)/Contents/
+	@commit="$$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"; \
+	if ! git diff --quiet 2>/dev/null || ! git diff --cached --quiet 2>/dev/null; then commit="$$commit-dirty"; fi; \
+	built="$$(date '+%Y-%m-%d %H:%M')"; \
+	/usr/libexec/PlistBuddy -c "Add :AFKGitCommit string $$commit" "$(APP_BUNDLE)/Contents/Info.plist" 2>/dev/null || \
+		/usr/libexec/PlistBuddy -c "Set :AFKGitCommit $$commit" "$(APP_BUNDLE)/Contents/Info.plist"; \
+	/usr/libexec/PlistBuddy -c "Add :AFKBuildTime string $$built" "$(APP_BUNDLE)/Contents/Info.plist" 2>/dev/null || \
+		/usr/libexec/PlistBuddy -c "Set :AFKBuildTime $$built" "$(APP_BUNDLE)/Contents/Info.plist"
 	cp Resources/lexicon.example.txt $(APP_BUNDLE)/Contents/Resources/lexicon.txt
 	cp Resources/AppIcon.icns $(APP_BUNDLE)/Contents/Resources/AppIcon.icns
 	@if [ -f "$(PROVISIONING_PROFILE)" ]; then \

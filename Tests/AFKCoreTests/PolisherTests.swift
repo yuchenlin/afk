@@ -40,6 +40,25 @@ final class PolisherTests: XCTestCase {
         XCTAssertTrue(messages[0]["content"]!.contains("GRPO"))
     }
 
+    func testStripFillersRemovesHesitationButKeepsRealWords() {
+        let spoken = "呃，我想请问的还是就是现在的MCP是怎么实现的？它的这个，呃，最后显示。好啊，明天见。uh, the ER diagram, um, stays."
+        let cleaned = Polisher.stripFillers(spoken)
+        XCTAssertFalse(cleaned.contains("呃"))
+        XCTAssertFalse(cleaned.contains("就是"))
+        XCTAssertTrue(cleaned.hasPrefix("我想请问的还是现在的MCP"))
+        XCTAssertTrue(cleaned.contains("它的这个，最后显示"))
+        XCTAssertTrue(cleaned.contains("好啊，明天见"))
+        XCTAssertTrue(cleaned.contains("ER diagram"))
+        XCTAssertFalse(cleaned.lowercased().contains("uh"))
+        XCTAssertFalse(cleaned.lowercased().contains("um"))
+        XCTAssertEqual(Polisher.stripFillers("嗯，好的"), "好的")
+        // Real conjunctions and words containing 额 must never be corrupted.
+        XCTAssertEqual(Polisher.stripFillers("先改代码，然后跑测试"), "先改代码，然后跑测试")
+        XCTAssertEqual(Polisher.stripFillers("这个，就是，我觉得可行"), "这个，我觉得可行")
+        XCTAssertEqual(Polisher.stripFillers("这个金额和额外名额都要查一下余额"), "这个金额和额外名额都要查一下余额")
+        XCTAssertEqual(Polisher.stripFillers("嗯"), "嗯", "never strip an entire utterance to empty")
+    }
+
     func testCleanStripsWrappers() {
         XCTAssertEqual(Polisher.clean("  \"Hello there.\"  "), "Hello there.")
         XCTAssertEqual(Polisher.clean("<transcript>\n好的，明天发。\n</transcript>"), "好的，明天发。")
@@ -55,12 +74,26 @@ final class PolisherTests: XCTestCase {
         XCTAssertFalse(Polisher.accept(raw: raw, polished: polished + " " + polished + " Here is some extra advice about harnesses."),
                        "answered or expanded instead of cleaning")
         XCTAssertTrue(Polisher.accept(raw: "嗯，好的", polished: "好的"), "short inputs only guard against expansion")
+        XCTAssertFalse(Polisher.accept(raw: "用英文去写一个 Notion page 总结一下改动", polished: "Write a Notion page summarizing the changes in English"),
+                       "accidental full translation from Chinese to English is rejected")
+        XCTAssertTrue(Polisher.accept(raw: "这个看样子像是一个LoRA黑金衣饰，我们讨论一下", polished: "这个看样子像是一个 reward hacking issue，我们讨论一下"),
+                      "restoring a short Chinese mishear to a longer English term is accepted")
     }
 
     func testShouldPolishSkipsVeryShortText() {
         XCTAssertFalse(Polisher.shouldPolish("OK."))
         XCTAssertFalse(Polisher.shouldPolish("好的谢谢"))
+        XCTAssertTrue(Polisher.shouldPolish("跑一下测试"), "5+ CJK chars is a full clause worth polishing")
+        XCTAssertTrue(Polisher.shouldPolish("嗯，好的"), "short text with fillers still gets cleaned")
         XCTAssertTrue(Polisher.shouldPolish("the, the product"))
+    }
+
+    func testTimeoutScalesWithTranscriptLength() {
+        let config = PolishConfig(apiKey: "k")
+        XCTAssertGreaterThanOrEqual(config.timeout, 15, "cloud polish tolerates backend latency spikes")
+        let shortReq = Polisher.request(text: "hello world test", config: config)
+        let longReq = Polisher.request(text: String(repeating: "测试", count: 200), config: config)
+        XCTAssertGreaterThan(longReq.timeoutInterval, shortReq.timeoutInterval)
     }
 
     private func response(_ status: Int, _ json: String) -> (Data, URLResponse) {
@@ -115,7 +148,7 @@ final class PolisherTests: XCTestCase {
             outcome = result
             done.fulfill()
         }
-        wait(for: [done], timeout: 15)
+        wait(for: [done], timeout: 30)
         if case .failure(PolishError.permissionDenied) = outcome {
             throw XCTSkip("XAI_API_KEY_VOICE has no chat access yet")
         }
