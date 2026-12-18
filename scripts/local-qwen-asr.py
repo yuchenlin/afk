@@ -41,7 +41,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("qwen-asr")
 
-MODEL_ID = os.environ.get("AFK_QWEN_ASR_MODEL", "mlx-community/Qwen3-ASR-1.7B-8bit")
+MODEL_ID = os.environ.get("AFK_QWEN_ASR_MODEL", "mlx-community/Qwen3-ASR-1.7B-4bit")
 HOST = os.environ.get("AFK_QWEN_ASR_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AFK_QWEN_ASR_PORT", "8179"))
 DEFAULT_LANGUAGE = os.environ.get("AFK_QWEN_ASR_LANGUAGE", "Chinese").strip()
@@ -55,6 +55,7 @@ SEP_MARKS = LIST_MARKS | SENTENCE_ENDS
 app = FastAPI(title="AFK Local Qwen3-ASR")
 _lock = threading.Lock()
 _model = None
+_last_active_at = 0.0
 
 
 def parse_hotwords(prompt: Optional[str]) -> Optional[list[str]]:
@@ -271,7 +272,7 @@ def _write_temp_wav(pcm: bytes, rate: int) -> tuple[str, float]:
 
 
 def _load_and_warmup() -> None:
-    global _model
+    global _model, _last_active_at
     if CACHE_LIMIT_MB > 0:
         try:
             mx.set_cache_limit(CACHE_LIMIT_MB * 1024 * 1024)
@@ -290,6 +291,7 @@ def _load_and_warmup() -> None:
             if lang:
                 kwargs["language"] = lang
             _ = _model.generate(wav_path, **kwargs)
+            _last_active_at = time.time()
             mx.clear_cache()
         log.info("Ready on http://%s:%d/v1 (total startup %.2fs)", HOST, PORT, time.time() - t0)
     finally:
@@ -319,6 +321,40 @@ def list_models():
     }
 
 
+@app.post("/v1/warmup")
+def warmup():
+    """Touch model weights into RAM/Metal while the user is speaking so key-up is fast.
+
+    Skips immediately if the model was active within the last 15 s or is currently busy,
+    so a warmup call never delays a real transcription request.
+    """
+    global _last_active_at
+    if _model is None:
+        return {"status": "loading"}
+    if time.time() - _last_active_at < 15.0:
+        return {"status": "already_warm"}
+    if not _lock.acquire(blocking=False):
+        return {"status": "busy"}
+    t0 = time.time()
+    wav_path, _ = _write_temp_wav(b"\x00\x00" * 1600, 16000)  # 0.1 s silence
+    try:
+        kwargs: dict = {"temperature": 0.0, "max_tokens": 1}
+        lang = resolve_language(None)
+        if lang:
+            kwargs["language"] = lang
+        _ = _model.generate(wav_path, **kwargs)
+        _last_active_at = time.time()
+        ms = (time.time() - t0) * 1000
+        log.info("warmed weights in %.0f ms", ms)
+        return {"status": "warmed", "ms": round(ms)}
+    finally:
+        _lock.release()
+        try:
+            os.unlink(wav_path)
+        except OSError:
+            pass
+
+
 @app.post("/v1/audio/transcriptions")
 async def transcribe(
     file: UploadFile = File(...),
@@ -327,6 +363,7 @@ async def transcribe(
     language: Optional[str] = Form(None),
     response_format: Optional[str] = Form("json"),
 ):
+    global _last_active_at
     if _model is None:
         raise HTTPException(status_code=503, detail="ASR model is still loading")
 
@@ -363,6 +400,7 @@ async def transcribe(
                     log.info("trimmed dictionary echo: %d -> %d chars", len(raw), len(cleaned))
                 if cleaned:
                     texts.append(cleaned)
+            _last_active_at = time.time()
             mx.clear_cache()
 
         text = join_transcripts(texts)

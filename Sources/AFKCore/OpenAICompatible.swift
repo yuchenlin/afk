@@ -30,10 +30,12 @@ public enum APIErrorBody {
 /// `POST {base}/audio/transcriptions` (OpenAI format), used for OpenRouter, OpenAI, and
 /// local OpenAI-compatible servers. Not streaming: the whole recording is sent at the end.
 public enum OpenAITranscriber {
-    /// Whisper-style prompts are capped at ~224 tokens; LLM-backed local/cloud endpoints
-    /// (Qwen3-ASR, gpt-4o-transcribe, etc.) handle much larger term lists.
+    /// Whisper prompts cap at ~224 tokens; local MLX Qwen3-ASR is both faster and sharper
+    /// with a focused top-50 hotword list (Polish still gets up to 500 terms + aliases);
+    /// cloud OpenAI-compatible models handle up to 150.
     static let maxWhisperPromptTerms = 40
-    static let maxPromptTerms = 200
+    static let maxLocalPromptTerms = 50
+    static let maxPromptTerms = 150
 
     public static func request(pcm: Data, endpoint: Endpoint, vocabulary: [String]) -> URLRequest? {
         guard let url = endpoint.url("/audio/transcriptions") else { return nil }
@@ -45,7 +47,14 @@ public enum OpenAITranscriber {
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 
         var fields = [("model", endpoint.model), ("response_format", "json")]
-        let limit = endpoint.provider == .whisper ? maxWhisperPromptTerms : maxPromptTerms
+        let limit: Int
+        if endpoint.provider == .whisper {
+            limit = maxWhisperPromptTerms
+        } else if endpoint.provider.hasEditableBaseURL {
+            limit = maxLocalPromptTerms
+        } else {
+            limit = maxPromptTerms
+        }
         let terms = vocabulary.prefix(limit)
         if !terms.isEmpty { fields.append(("prompt", terms.joined(separator: ", "))) }
 
@@ -85,6 +94,17 @@ public enum OpenAITranscriber {
         }
         task.resume()
         return task
+    }
+
+    /// Touches a local ASR server's `/warmup` endpoint while the user starts speaking so
+    /// swapped-out weights page back into RAM before key-up. Silently ignored if unsupported.
+    public static func warmUp(_ endpoint: Endpoint, urlSession: URLSession = .shared) {
+        guard endpoint.provider == .custom, let url = endpoint.url("/warmup") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 6
+        endpoint.authorize(&request)
+        urlSession.dataTask(with: request) { _, _, _ in }.resume()
     }
 
     /// Normalizes transcripts from Whisper-family models: drops non-speech tags such as

@@ -76,6 +76,8 @@ final class PolisherTests: XCTestCase {
         XCTAssertTrue(Polisher.accept(raw: "嗯，好的", polished: "好的"), "short inputs only guard against expansion")
         XCTAssertFalse(Polisher.accept(raw: "用英文去写一个 Notion page 总结一下改动", polished: "Write a Notion page summarizing the changes in English"),
                        "accidental full translation from Chinese to English is rejected")
+        XCTAssertFalse(Polisher.accept(raw: "I feel the product harness could be on the cursor codebase.", polished: "我觉得产品功能可以集成到 Cursor codebase 中。"),
+                       "accidental full translation from English to Chinese is rejected")
         XCTAssertTrue(Polisher.accept(raw: "这个看样子像是一个LoRA黑金衣饰，我们讨论一下", polished: "这个看样子像是一个 reward hacking issue，我们讨论一下"),
                       "restoring a short Chinese mishear to a longer English term is accepted")
     }
@@ -157,6 +159,9 @@ final class PolisherTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         XCTAssertEqual(TalkSettings.load(from: defaults).outputStyle, .polished)
         var s = TalkSettings()
+        s.outputStyle = .fast
+        s.save(to: defaults)
+        XCTAssertEqual(TalkSettings.load(from: defaults).outputStyle, .fast)
         s.outputStyle = .original
         s.save(to: defaults)
         XCTAssertEqual(TalkSettings.load(from: defaults).outputStyle, .original)

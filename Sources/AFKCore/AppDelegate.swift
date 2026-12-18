@@ -58,6 +58,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     /// After a permission error, polishing is skipped until this time so dictation stays fast.
     private var polishPausedUntil: Date?
     private var polishProblem: String?
+    /// Avoids redundant local polish warm-ups during back-to-back dictations.
+    private var lastPolishWarmUpAt: Date = .distantPast
     /// Missing or rejected API key / unknown model; shown at the top of the menu.
     private var apiProblem: String?
     /// Identifies the utterance awaiting a result; stale results and the watchdog check it.
@@ -329,6 +331,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         session.start()
         self.session = session
         capture = kind
+        warmUpSpeechModelIfLocal(endpoint)
         warmUpPolishModelIfLocal()
         captureIsSelfTest = selfTestStartingCapture
         captureStartedAt = start
@@ -456,16 +459,26 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         switch result {
         case let .success(text) where !text.isEmpty:
             let withAliases = lexicon.applyReplacements(to: text)
-            guard settings.outputStyle == .polished, Polisher.shouldPolish(withAliases) else {
+            switch settings.outputStyle {
+            case .original:
                 finalize(withAliases, raw: withAliases == text ? nil : text, pcm: pcm, paste: paste, record: record, duration: duration)
                 return
-            }
-            if let until = polishPausedUntil, until > Date() {
-                finalize(withAliases, raw: withAliases == text ? nil : text, pcm: pcm, paste: paste, record: record, duration: duration,
-                         fallbackReason: polishProblem ?? "polish unavailable")
+            case .fast:
+                let cleaned = lexicon.applyReplacements(to: Polisher.stripFillers(withAliases))
+                finalize(cleaned, raw: cleaned == text ? nil : text, pcm: pcm, paste: paste, record: record, duration: duration)
                 return
+            case .polished:
+                guard Polisher.shouldPolish(withAliases) else {
+                    finalize(withAliases, raw: withAliases == text ? nil : text, pcm: pcm, paste: paste, record: record, duration: duration)
+                    return
+                }
+                if let until = polishPausedUntil, until > Date() {
+                    finalize(withAliases, raw: withAliases == text ? nil : text, pcm: pcm, paste: paste, record: record, duration: duration,
+                             fallbackReason: polishProblem ?? "polish unavailable")
+                    return
+                }
+                polish(raw: text, prepared: withAliases, pcm: pcm, paste: paste, record: record, duration: duration)
             }
-            polish(raw: text, prepared: withAliases, pcm: pcm, paste: paste, record: record, duration: duration)
         case .success:
             overlay.showNotice("Didn't catch any speech — try again", symbol: "mic.slash.fill")
         case let .failure(error):
@@ -509,6 +522,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func settingsSaved() {
+        lastPolishWarmUpAt = .distantPast
         warmUpPolishModelIfLocal()
         setApiProblem(nil)
         polishProblem = nil
@@ -545,6 +559,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             self.pendingResultID = nil
             switch result {
             case let .success(polished):
+                if endpoint.provider.hasEditableBaseURL { self.lastPolishWarmUpAt = Date() }
                 self.polishProblem = nil
                 self.polishPausedUntil = nil
                 let final = activeLexicon.applyReplacements(to: polished)
@@ -640,11 +655,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
-    /// Local polish models take a while to load on first use; start that while the user talks.
+    /// Local ASR weights may have been paged to swap while idle; touch them as soon as
+    /// the user presses the shortcut so key-up doesn't wait for disk page-in.
+    private func warmUpSpeechModelIfLocal(_ endpoint: Endpoint) {
+        guard endpoint.provider == .custom else { return }
+        OpenAITranscriber.warmUp(endpoint)
+    }
+
+    /// Local polish models take a while to load or page back in from swap, and prefix-KV
+    /// servers benefit from warming the real system prompt while the user talks.
     private func warmUpPolishModelIfLocal() {
         guard settings.outputStyle == .polished, case let .success(endpoint) = Endpoint.current(for: .polish),
               endpoint.provider.hasEditableBaseURL else { return }
-        Polisher.warmUp(endpoint)
+        guard Date().timeIntervalSince(lastPolishWarmUpAt) >= 15 else { return }
+        lastPolishWarmUpAt = Date()
+        Polisher.warmUp(endpoint, vocabulary: lexicon.termsForPolish)
     }
 
     /// Records the transcript in history and pastes (or shows) it. `fallbackReason` explains
@@ -1048,12 +1073,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func refreshOutputMenu() {
-        outputItem.title = "Output: " + (settings.outputStyle == .polished ? "Polished" : "Original")
+        let label: String
+        switch settings.outputStyle {
+        case .original: label = "Original"
+        case .fast: label = "Fast (Local)"
+        case .polished: label = "Polished"
+        }
+        outputItem.title = "Output: \(label)"
         let submenu = NSMenu()
         submenu.autoenablesItems = false
         let options: [(OutputStyle, String)] = [
             (.original, "Original — exactly what was heard"),
-            (.polished, "Polished — remove fillers, repeats and false starts"),
+            (.fast, "Fast (Local) — instant filler & alias cleanup (no LLM wait)"),
+            (.polished, "Polished — full LLM cleanup, punctuation and homophones"),
         ]
         for (style, label) in options {
             let item = NSMenuItem(title: label, action: #selector(selectOutputStyle(_:)), keyEquivalent: "")

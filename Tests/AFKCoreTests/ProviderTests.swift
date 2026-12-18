@@ -88,6 +88,24 @@ final class ProviderTests: XCTestCase {
         let localReq = try XCTUnwrap(OpenAITranscriber.request(pcm: Data(count: 10), endpoint: local, vocabulary: []))
         XCTAssertNil(localReq.value(forHTTPHeaderField: "Authorization"), "no key, no auth header")
         XCTAssertFalse(String(decoding: localReq.httpBody!, as: UTF8.self).contains("name=\"prompt\""))
+
+        // Local custom ASR caps hotwords to Top 50 (fast + sharp), Whisper to 40, cloud to 150.
+        let manyTerms = (1...180).map { "Term\($0)" }
+        let localCapped = try XCTUnwrap(OpenAITranscriber.request(pcm: Data(count: 10), endpoint: local, vocabulary: manyTerms))
+        let localBody = String(decoding: try XCTUnwrap(localCapped.httpBody), as: UTF8.self)
+        XCTAssertTrue(localBody.contains("Term50"))
+        XCTAssertFalse(localBody.contains("Term51"))
+
+        let whisper = Endpoint(provider: .whisper, apiKey: nil, model: "whisper")
+        let whisperCapped = try XCTUnwrap(OpenAITranscriber.request(pcm: Data(count: 10), endpoint: whisper, vocabulary: manyTerms))
+        let whisperBody = String(decoding: try XCTUnwrap(whisperCapped.httpBody), as: UTF8.self)
+        XCTAssertTrue(whisperBody.contains("Term40"))
+        XCTAssertFalse(whisperBody.contains("Term41"))
+
+        let cloudCapped = try XCTUnwrap(OpenAITranscriber.request(pcm: Data(count: 10), endpoint: endpoint, vocabulary: manyTerms))
+        let cloudBody = String(decoding: try XCTUnwrap(cloudCapped.httpBody), as: UTF8.self)
+        XCTAssertTrue(cloudBody.contains("Term150"))
+        XCTAssertFalse(cloudBody.contains("Term151"))
     }
 
     func testChatRequestParametersPerProvider() throws {
