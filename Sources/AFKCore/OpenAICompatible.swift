@@ -139,10 +139,7 @@ public final class BatchSpeechSession: SpeechSession, @unchecked Sendable {
     private var committedTexts: [String] = []
     private var pieceInFlight = false
     private var pieceTask: URLSessionDataTask?
-    private var previewTask: URLSessionDataTask?
-    private var previewText = ""
     private var lastPauseCheckBytes = 0
-    private var lastPreviewAt = Date.distantPast
     private var pendingFinish: ((@MainActor @Sendable (Result<String, Error>) -> Void))?
 
     // 16 kHz mono PCM16 = 32,000 bytes/s.
@@ -150,9 +147,6 @@ public final class BatchSpeechSession: SpeechSession, @unchecked Sendable {
     private static let pieceTriggerBytes = 14 * bytesPerSecond
     private static let pieceMinCutSample = 10 * AudioRecorder.sampleRate
     private static let pieceMaxBytes = 24 * bytesPerSecond
-    private static let previewInterval: TimeInterval = 2.5
-    private static let previewMinBytes = Int(1.5 * Double(bytesPerSecond))
-    private static let previewMaxBytes = 12 * bytesPerSecond
 
     public init(
         endpoint: Endpoint,
@@ -189,8 +183,6 @@ public final class BatchSpeechSession: SpeechSession, @unchecked Sendable {
         queue.async {
             guard !self.cancelled else { return }
             self.finishRequested = true
-            self.previewTask?.cancel()
-            self.previewTask = nil
             if self.pieceInFlight {
                 // Wait for the already-running committed piece before transcribing only the tail.
                 self.pendingFinish = completion
@@ -204,8 +196,6 @@ public final class BatchSpeechSession: SpeechSession, @unchecked Sendable {
         queue.async {
             self.cancelled = true
             self.pendingFinish = nil
-            self.previewTask?.cancel()
-            self.previewTask = nil
             self.pieceTask?.cancel()
             self.pieceTask = nil
             self.task?.cancel()
@@ -213,74 +203,49 @@ public final class BatchSpeechSession: SpeechSession, @unchecked Sendable {
         }
     }
 
-    // MARK: - Incremental Pieces & Live Preview (local ASR)
+    // MARK: - Incremental Committed Pieces (local ASR)
 
+    /// Transcribes finished stretches at natural pauses during long (>14 s) recordings.
+    /// Avoids throwaway short-utterance preview requests, which would head-of-line block
+    /// `finish()` on a single-worker local MLX server when the user releases the key.
     private func maybeScheduleBackgroundWork() {
         guard !pieceInFlight else { return }
         let uncommitted = audio.count - committedBytes
 
-        // 1. Committed piece on natural pause (>= 14 s uncommitted) or forced quietest cut (>= 24 s).
-        if uncommitted >= Self.pieceTriggerBytes && audio.count - lastPauseCheckBytes >= Self.bytesPerSecond {
-            lastPauseCheckBytes = audio.count
-            let slice = Data(audio[committedBytes...])
-            let sliceSamples = slice.count / 2
-            var cutSample: Int?
-            if let pause = AudioDSP.findPauseCut(
-                in: slice,
-                sampleRate: AudioRecorder.sampleRate,
-                minSample: Self.pieceMinCutSample,
-                maxSample: sliceSamples,
-                minPauseMs: 350
-            ) {
-                cutSample = pause
-            } else if uncommitted >= Self.pieceMaxBytes {
-                cutSample = AudioDSP.quietestCut(
-                    in: slice,
-                    fromSample: (sliceSamples * 3) / 4,
-                    toSample: sliceSamples,
-                    windowSamples: AudioRecorder.sampleRate / 10
-                )
-            }
+        guard uncommitted >= Self.pieceTriggerBytes,
+              audio.count - lastPauseCheckBytes >= Self.bytesPerSecond
+        else { return }
 
-            if let cutSample, cutSample > 0 {
-                let cutBytes = min(cutSample * 2, slice.count) & ~1
-                if cutBytes > Self.bytesPerSecond {
-                    startCommittedPiece(byteCount: cutBytes)
-                    return
-                }
-            }
+        lastPauseCheckBytes = audio.count
+        let slice = Data(audio[committedBytes...])
+        let sliceSamples = slice.count / 2
+        var cutSample: Int?
+        if let pause = AudioDSP.findPauseCut(
+            in: slice,
+            sampleRate: AudioRecorder.sampleRate,
+            minSample: Self.pieceMinCutSample,
+            maxSample: sliceSamples,
+            minPauseMs: 350
+        ) {
+            cutSample = pause
+        } else if uncommitted >= Self.pieceMaxBytes {
+            cutSample = AudioDSP.quietestCut(
+                in: slice,
+                fromSample: (sliceSamples * 3) / 4,
+                toSample: sliceSamples,
+                windowSamples: AudioRecorder.sampleRate / 10
+            )
         }
 
-        // 2. Lightweight live preview for the pill while speaking (cancelled immediately on finish).
-        let now = Date()
-        if previewTask == nil,
-           uncommitted >= Self.previewMinBytes,
-           uncommitted <= Self.previewMaxBytes,
-           now.timeIntervalSince(lastPreviewAt) >= Self.previewInterval {
-            lastPreviewAt = now
-            let snap = AudioDSP.process(pcm16: Data(audio[committedBytes...]))
-            previewTask = OpenAITranscriber.transcribe(
-                pcm: snap,
-                endpoint: endpoint,
-                vocabulary: vocabulary,
-                urlSession: urlSession
-            ) { [weak self] result in
-                guard let self else { return }
-                self.queue.async {
-                    self.previewTask = nil
-                    guard !self.cancelled, !self.finishRequested else { return }
-                    if case let .success(text) = result, !text.isEmpty {
-                        self.previewText = text
-                        self.emitPartial()
-                    }
-                }
+        if let cutSample, cutSample > 0 {
+            let cutBytes = min(cutSample * 2, slice.count) & ~1
+            if cutBytes > Self.bytesPerSecond {
+                startCommittedPiece(byteCount: cutBytes)
             }
         }
     }
 
     private func startCommittedPiece(byteCount: Int) {
-        previewTask?.cancel()
-        previewTask = nil
         pieceInFlight = true
         let targetEnd = committedBytes + byteCount
         let rawPiece = Data(audio[committedBytes..<targetEnd])
@@ -302,7 +267,6 @@ public final class BatchSpeechSession: SpeechSession, @unchecked Sendable {
                 case let .success(text):
                     self.committedBytes = targetEnd
                     if !text.isEmpty { self.committedTexts.append(text) }
-                    self.previewText = ""
                     sttLog.info("batch piece: committed \(text.count, privacy: .public) chars in \(seconds, privacy: .public)s")
                     self.emitPartial()
                 case let .failure(error):
@@ -317,8 +281,7 @@ public final class BatchSpeechSession: SpeechSession, @unchecked Sendable {
     }
 
     private func emitPartial() {
-        let parts = committedTexts + (previewText.isEmpty ? [] : [previewText])
-        let text = TranscriptAssembler.join(parts)
+        let text = TranscriptAssembler.join(committedTexts)
         guard !text.isEmpty else { return }
         let handler = onPartial
         DispatchQueue.main.async { handler?(text) }
