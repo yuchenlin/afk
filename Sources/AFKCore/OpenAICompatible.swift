@@ -2,8 +2,10 @@ import Foundation
 
 /// One push-to-talk utterance, whichever provider transcribes it.
 public protocol SpeechSession: AnyObject {
-    /// Live transcript while recording (streaming providers only), on the main queue.
+    /// Live transcript while recording (streaming or local incremental providers), on the main queue.
     var onPartial: (@MainActor @Sendable (String) -> Void)? { get set }
+    /// Raw 16 kHz mono PCM16 captured for this utterance (used for history audio retention / Retry).
+    var recordedPCM: Data { get }
     func start()
     func append(_ chunk: Data)
     func finish(timeout: TimeInterval, completion: @escaping @MainActor @Sendable (Result<String, Error>) -> Void)
@@ -113,62 +115,251 @@ public enum OpenAITranscriber {
     }
 }
 
-/// Records the whole utterance, then transcribes it in one request when it ends.
+/// Records the utterance and transcribes it via OpenAI-compatible `/audio/transcriptions`.
+///
+/// For local servers (`hasEditableBaseURL`, e.g. local Qwen3-ASR or Whisper), long recordings
+/// are incrementally transcribed in the background at natural quiet pauses (Voxt's `pieces`
+/// pattern) and show live partial previews in the pill, so `finish` only waits on the final tail.
 public final class BatchSpeechSession: SpeechSession, @unchecked Sendable {
     public var onPartial: (@MainActor @Sendable (String) -> Void)?
 
     private let endpoint: Endpoint
     private let vocabulary: [String]
     private let urlSession: URLSession
+    private let enableIncremental: Bool
     private let queue = DispatchQueue(label: "xyz.yuchenlin.afk.batch-stt")
+
     private var audio = Data()
     private var cancelled = false
+    private var finishRequested = false
     private var task: URLSessionDataTask?
 
-    public init(endpoint: Endpoint, vocabulary: [String], urlSession: URLSession = .shared) {
+    // Incremental background piece state (all confined to `queue`).
+    private var committedBytes = 0
+    private var committedTexts: [String] = []
+    private var pieceInFlight = false
+    private var pieceTask: URLSessionDataTask?
+    private var previewTask: URLSessionDataTask?
+    private var previewText = ""
+    private var lastPauseCheckBytes = 0
+    private var lastPreviewAt = Date.distantPast
+    private var pendingFinish: ((@MainActor @Sendable (Result<String, Error>) -> Void))?
+
+    // 16 kHz mono PCM16 = 32,000 bytes/s.
+    private static let bytesPerSecond = AudioRecorder.sampleRate * 2
+    private static let pieceTriggerBytes = 14 * bytesPerSecond
+    private static let pieceMinCutSample = 10 * AudioRecorder.sampleRate
+    private static let pieceMaxBytes = 24 * bytesPerSecond
+    private static let previewInterval: TimeInterval = 2.5
+    private static let previewMinBytes = Int(1.5 * Double(bytesPerSecond))
+    private static let previewMaxBytes = 12 * bytesPerSecond
+
+    public init(
+        endpoint: Endpoint,
+        vocabulary: [String],
+        urlSession: URLSession = .shared,
+        enableIncremental: Bool? = nil
+    ) {
         self.endpoint = endpoint
         self.vocabulary = vocabulary
         self.urlSession = urlSession
+        self.enableIncremental = enableIncremental ?? endpoint.provider.hasEditableBaseURL
+    }
+
+    public var recordedPCM: Data {
+        queue.sync { audio }
     }
 
     public func start() {
-        sttLog.info("batch: recording for \(self.endpoint.provider.displayName, privacy: .public) \(self.endpoint.model, privacy: .public)")
+        sttLog.info("batch: recording for \(self.endpoint.provider.displayName, privacy: .public) \(self.endpoint.model, privacy: .public) (incremental=\(self.enableIncremental, privacy: .public))")
     }
 
     public func append(_ chunk: Data) {
-        queue.async { if !self.cancelled { self.audio.append(chunk) } }
+        queue.async {
+            guard !self.cancelled, !self.finishRequested else { return }
+            self.audio.append(chunk)
+            if self.enableIncremental {
+                self.maybeScheduleBackgroundWork()
+            }
+        }
     }
 
-    /// `timeout` is unused: the request has its own timeout and the app has a watchdog.
+    /// `timeout` is unused: each HTTP request has its own timeout and the app has a watchdog.
     public func finish(timeout: TimeInterval, completion: @escaping @MainActor @Sendable (Result<String, Error>) -> Void) {
         queue.async {
             guard !self.cancelled else { return }
-            let pcm = self.audio
-            // Under ~0.2 s of audio there's nothing worth sending.
-            guard pcm.count > AudioRecorder.sampleRate * 2 / 5 else {
-                DispatchQueue.main.async { completion(.success("")) }
+            self.finishRequested = true
+            self.previewTask?.cancel()
+            self.previewTask = nil
+            if self.pieceInFlight {
+                // Wait for the already-running committed piece before transcribing only the tail.
+                self.pendingFinish = completion
                 return
             }
-            let started = Date()
-            // The task's handler retains self until the result is delivered.
-            self.task = OpenAITranscriber.transcribe(pcm: pcm, endpoint: self.endpoint, vocabulary: self.vocabulary, urlSession: self.urlSession) { result in
-                let seconds = Date().timeIntervalSince(started)
-                self.queue.async {
-                    guard !self.cancelled else { return }
-                    switch result {
-                    case let .success(text): sttLog.info("batch: \(text.count) chars in \(seconds, privacy: .public)s")
-                    case let .failure(error): sttLog.error("batch failed: \(error.localizedDescription, privacy: .public)")
-                    }
-                    DispatchQueue.main.async { completion(result) }
-                }
-            }
+            self.finishTail(completion: completion)
         }
     }
 
     public func cancel() {
         queue.async {
             self.cancelled = true
+            self.pendingFinish = nil
+            self.previewTask?.cancel()
+            self.previewTask = nil
+            self.pieceTask?.cancel()
+            self.pieceTask = nil
             self.task?.cancel()
+            self.task = nil
+        }
+    }
+
+    // MARK: - Incremental Pieces & Live Preview (local ASR)
+
+    private func maybeScheduleBackgroundWork() {
+        guard !pieceInFlight else { return }
+        let uncommitted = audio.count - committedBytes
+
+        // 1. Committed piece on natural pause (>= 14 s uncommitted) or forced quietest cut (>= 24 s).
+        if uncommitted >= Self.pieceTriggerBytes && audio.count - lastPauseCheckBytes >= Self.bytesPerSecond {
+            lastPauseCheckBytes = audio.count
+            let slice = Data(audio[committedBytes...])
+            let sliceSamples = slice.count / 2
+            var cutSample: Int?
+            if let pause = AudioDSP.findPauseCut(
+                in: slice,
+                sampleRate: AudioRecorder.sampleRate,
+                minSample: Self.pieceMinCutSample,
+                maxSample: sliceSamples,
+                minPauseMs: 350
+            ) {
+                cutSample = pause
+            } else if uncommitted >= Self.pieceMaxBytes {
+                cutSample = AudioDSP.quietestCut(
+                    in: slice,
+                    fromSample: (sliceSamples * 3) / 4,
+                    toSample: sliceSamples,
+                    windowSamples: AudioRecorder.sampleRate / 10
+                )
+            }
+
+            if let cutSample, cutSample > 0 {
+                let cutBytes = min(cutSample * 2, slice.count) & ~1
+                if cutBytes > Self.bytesPerSecond {
+                    startCommittedPiece(byteCount: cutBytes)
+                    return
+                }
+            }
+        }
+
+        // 2. Lightweight live preview for the pill while speaking (cancelled immediately on finish).
+        let now = Date()
+        if previewTask == nil,
+           uncommitted >= Self.previewMinBytes,
+           uncommitted <= Self.previewMaxBytes,
+           now.timeIntervalSince(lastPreviewAt) >= Self.previewInterval {
+            lastPreviewAt = now
+            let snap = AudioDSP.process(pcm16: Data(audio[committedBytes...]))
+            previewTask = OpenAITranscriber.transcribe(
+                pcm: snap,
+                endpoint: endpoint,
+                vocabulary: vocabulary,
+                urlSession: urlSession
+            ) { [weak self] result in
+                guard let self else { return }
+                self.queue.async {
+                    self.previewTask = nil
+                    guard !self.cancelled, !self.finishRequested else { return }
+                    if case let .success(text) = result, !text.isEmpty {
+                        self.previewText = text
+                        self.emitPartial()
+                    }
+                }
+            }
+        }
+    }
+
+    private func startCommittedPiece(byteCount: Int) {
+        previewTask?.cancel()
+        previewTask = nil
+        pieceInFlight = true
+        let targetEnd = committedBytes + byteCount
+        let rawPiece = Data(audio[committedBytes..<targetEnd])
+        let processed = AudioDSP.process(pcm16: rawPiece)
+        let started = Date()
+        sttLog.info("batch piece: transcribing \(rawPiece.count, privacy: .public) bytes in background")
+        pieceTask = OpenAITranscriber.transcribe(
+            pcm: processed,
+            endpoint: endpoint,
+            vocabulary: vocabulary,
+            urlSession: urlSession
+        ) { result in
+            let seconds = Date().timeIntervalSince(started)
+            self.queue.async {
+                self.pieceTask = nil
+                self.pieceInFlight = false
+                guard !self.cancelled else { return }
+                switch result {
+                case let .success(text):
+                    self.committedBytes = targetEnd
+                    if !text.isEmpty { self.committedTexts.append(text) }
+                    self.previewText = ""
+                    sttLog.info("batch piece: committed \(text.count, privacy: .public) chars in \(seconds, privacy: .public)s")
+                    self.emitPartial()
+                case let .failure(error):
+                    sttLog.error("batch piece failed (will retry on finish): \(error.localizedDescription, privacy: .public)")
+                }
+                if let completion = self.pendingFinish {
+                    self.pendingFinish = nil
+                    self.finishTail(completion: completion)
+                }
+            }
+        }
+    }
+
+    private func emitPartial() {
+        let parts = committedTexts + (previewText.isEmpty ? [] : [previewText])
+        let text = TranscriptAssembler.join(parts)
+        guard !text.isEmpty else { return }
+        let handler = onPartial
+        DispatchQueue.main.async { handler?(text) }
+    }
+
+    private func finishTail(completion: @escaping @MainActor @Sendable (Result<String, Error>) -> Void) {
+        let tail = Data(audio[committedBytes...])
+        let prefixTexts = committedTexts
+        // Under ~0.2 s of remaining audio: return committed pieces immediately (or empty).
+        guard tail.count > AudioRecorder.sampleRate * 2 / 5 else {
+            let joined = TranscriptAssembler.join(prefixTexts)
+            DispatchQueue.main.async { completion(.success(joined)) }
+            return
+        }
+        let processed = AudioDSP.process(pcm16: tail)
+        let started = Date()
+        // The task's handler retains self until the result is delivered.
+        self.task = OpenAITranscriber.transcribe(
+            pcm: processed,
+            endpoint: self.endpoint,
+            vocabulary: self.vocabulary,
+            urlSession: self.urlSession
+        ) { result in
+            let seconds = Date().timeIntervalSince(started)
+            self.queue.async {
+                guard !self.cancelled else { return }
+                switch result {
+                case let .success(text):
+                    let joined = TranscriptAssembler.join(prefixTexts + [text])
+                    sttLog.info("batch: \(joined.count) chars (\(prefixTexts.count) piece(s) + tail in \(seconds, privacy: .public)s)")
+                    DispatchQueue.main.async { completion(.success(joined)) }
+                case let .failure(error):
+                    sttLog.error("batch failed: \(error.localizedDescription, privacy: .public)")
+                    if !prefixTexts.isEmpty {
+                        let joined = TranscriptAssembler.join(prefixTexts)
+                        DispatchQueue.main.async { completion(.success(joined)) }
+                    } else {
+                        DispatchQueue.main.async { completion(.failure(error)) }
+                    }
+                }
+            }
         }
     }
 }

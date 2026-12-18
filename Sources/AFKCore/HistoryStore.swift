@@ -14,6 +14,8 @@ public struct TranscriptEntry: Codable, Identifiable, Equatable, Sendable {
     /// App that was frontmost when the transcript arrived (where it was pasted).
     public let appName: String?
     public let pasted: Bool
+    /// Optional WAV filename under the history recordings folder (for replay & Retry).
+    public let audioFileName: String?
 
     public init(
         id: UUID = UUID(),
@@ -22,7 +24,8 @@ public struct TranscriptEntry: Codable, Identifiable, Equatable, Sendable {
         rawText: String? = nil,
         duration: TimeInterval? = nil,
         appName: String? = nil,
-        pasted: Bool
+        pasted: Bool,
+        audioFileName: String? = nil
     ) {
         self.id = id
         self.date = date
@@ -31,14 +34,19 @@ public struct TranscriptEntry: Codable, Identifiable, Equatable, Sendable {
         self.duration = duration
         self.appName = appName
         self.pasted = pasted
+        self.audioFileName = audioFileName
     }
 }
 
-/// Every transcript, newest first, persisted as JSON (mode 600) on each change.
+/// Every transcript, newest first, persisted as JSON (mode 600) on each change,
+/// with rolling WAV retention for the latest recordings so entries can be replayed or retried.
 @MainActor
 public final class HistoryStore: ObservableObject {
+    public static let maxSavedRecordings = 50
+
     @Published public private(set) var entries: [TranscriptEntry] = []
     public let fileURL: URL
+    public let recordingsDirectory: URL
 
     public nonisolated static var defaultURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -47,23 +55,93 @@ public final class HistoryStore: ObservableObject {
 
     public init(fileURL: URL = HistoryStore.defaultURL) {
         self.fileURL = fileURL
+        self.recordingsDirectory = fileURL.deletingLastPathComponent().appendingPathComponent("recordings", isDirectory: true)
         load()
     }
 
     public func add(_ entry: TranscriptEntry) {
         entries.insert(entry, at: 0)
+        pruneOldRecordings()
+        save()
+    }
+
+    /// Replaces an existing entry in place (e.g. after Retry re-transcribes its saved audio).
+    public func update(_ entry: TranscriptEntry) {
+        guard let idx = entries.firstIndex(where: { $0.id == entry.id }) else { return }
+        entries[idx] = entry
         save()
     }
 
     public func delete(ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
+        for entry in entries where ids.contains(entry.id) {
+            removeRecordingFile(entry.audioFileName)
+        }
         entries.removeAll { ids.contains($0.id) }
         save()
     }
 
     public func clear() {
+        for entry in entries {
+            removeRecordingFile(entry.audioFileName)
+        }
         entries.removeAll()
         save()
+    }
+
+    /// Persists 16 kHz mono PCM16 as a private WAV file (mode 600) for replay/retry.
+    @discardableResult
+    public func saveRecording(pcm16: Data, for entryID: UUID, sampleRate: Int = AudioRecorder.sampleRate) -> String? {
+        guard pcm16.count > sampleRate * 2 / 5 else { return nil }
+        let fileName = "\(entryID.uuidString).wav"
+        let url = recordingsDirectory.appendingPathComponent(fileName)
+        do {
+            try FileManager.default.createDirectory(at: recordingsDirectory, withIntermediateDirectories: true)
+            let wav = OpenAITranscriber.wav(pcm16: pcm16, sampleRate: sampleRate)
+            try wav.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return fileName
+        } catch {
+            historyLog.error("couldn't save recording \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    /// Returns the existing WAV file URL for `entry`, or nil if absent/pruned.
+    public func recordingURL(for entry: TranscriptEntry) -> URL? {
+        guard let name = entry.audioFileName else { return nil }
+        let url = recordingsDirectory.appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// Reads raw 16 kHz mono PCM16 back out of a saved WAV recording (strips the 44-byte RIFF header).
+    public func loadRecordingPCM(for entry: TranscriptEntry) -> Data? {
+        guard let url = recordingURL(for: entry), let data = try? Data(contentsOf: url), data.count > 44 else {
+            return nil
+        }
+        return Data(data.dropFirst(44))
+    }
+
+    private func pruneOldRecordings() {
+        var kept = 0
+        for i in entries.indices {
+            guard let name = entries[i].audioFileName else { continue }
+            if kept < Self.maxSavedRecordings {
+                kept += 1
+            } else {
+                removeRecordingFile(name)
+                let e = entries[i]
+                entries[i] = TranscriptEntry(
+                    id: e.id, date: e.date, text: e.text, rawText: e.rawText,
+                    duration: e.duration, appName: e.appName, pasted: e.pasted, audioFileName: nil
+                )
+            }
+        }
+    }
+
+    private func removeRecordingFile(_ name: String?) {
+        guard let name else { return }
+        try? FileManager.default.removeItem(at: recordingsDirectory.appendingPathComponent(name))
     }
 
     /// Case- and accent-insensitive match on the text, original text, or app name; empty query returns all.

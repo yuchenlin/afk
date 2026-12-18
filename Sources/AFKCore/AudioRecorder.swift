@@ -288,6 +288,9 @@ public final class AudioRecorder {
         }
         let target = self.target
         let handlers = self.handlers
+        // External mics bypass macOS Voice Processing, so apply a lightweight 80 Hz high-pass
+        // to strip USB/headset hum and DC offset before sending PCM to STT.
+        let highPass = voiceProcessing ? nil : AudioDSP.HighPassFilter(sampleRate: AudioRecorder.sampleRate)
         // Passing `format: nil` taps the node's native format without calling SetOutputFormat
         // on the AudioUnit (which throws -10865 if already initialized or when VPIO exposes
         // a 9-channel aggregate format). We extract clean mono before resampling to 16 kHz.
@@ -308,14 +311,16 @@ public final class AudioRecorder {
             guard state.0 else { return }
             if state.1 {
                 converter.reset()
+                highPass?.reset()
             }
             if state.4 {
                 audioLog.info("first audio buffer \(state.5 * 1000, privacy: .public) ms after start (\(buffer.format.sampleRate, privacy: .public) Hz, \(buffer.format.channelCount, privacy: .public) ch, \(buffer.frameLength, privacy: .public) frames)")
             }
             state.2(Self.level(of: buffer))
             guard let mono = Self.toMonoFloat32(buffer, format: monoFormat, voiceProcessing: voiceProcessing),
-                  let data = Self.convert(mono, with: converter, to: target), !data.isEmpty
+                  let converted = Self.convert(mono, with: converter, to: target), !converted.isEmpty
             else { return }
+            let data = highPass?.process(converted) ?? converted
             state.3(data)
         }
     }

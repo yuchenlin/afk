@@ -1,19 +1,25 @@
 import AppKit
 import SwiftUI
 
-/// Editor for the custom vocabulary (one term per line), sent to Grok as key terms.
+/// Editor for the custom vocabulary (one term per line, plus optional `Term = alias1, alias2`),
+/// with a banner of suggestions learned automatically from manual post-paste edits.
 @MainActor
 public final class VocabularyWindowController: NSObject, NSWindowDelegate {
     /// Called with the saved vocabulary.
     public var onSave: ((LexiconStore) -> Void)?
 
+    private let suggestions: SuggestionStore
     private let model = VocabularyEditorModel()
     private var window: NSWindow?
 
-    public override init() {
+    public init(suggestions: SuggestionStore? = nil) {
+        self.suggestions = suggestions ?? SuggestionStore()
         super.init()
         model.save = { [weak self] in self?.save() }
         model.cancel = { [weak self] in self?.window?.close() }
+        model.applyLine = { [weak self] line, suggestionID in
+            self?.acceptSuggestion(line: line, id: suggestionID)
+        }
     }
 
     public func show() {
@@ -23,6 +29,20 @@ public final class VocabularyWindowController: NSObject, NSWindowDelegate {
         window?.center()
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func acceptSuggestion(line: String, id: UUID) {
+        var current = model.text
+        if !current.isEmpty && !current.hasSuffix("\n") { current += "\n" }
+        current += line + "\n"
+        model.text = current
+        suggestions.dismiss(id: id)
+        do {
+            try VocabularyStore.save(model.text)
+            onSave?(LexiconStore(from: model.text))
+        } catch {
+            model.error = "Couldn't save: \(error.localizedDescription)"
+        }
     }
 
     private func save() {
@@ -37,15 +57,15 @@ public final class VocabularyWindowController: NSObject, NSWindowDelegate {
 
     private func makeWindow() -> NSWindow {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 560),
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 600),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
         window.title = "AFK Vocabulary"
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 420, height: 380)
-        window.contentView = NSHostingView(rootView: VocabularyEditorView(model: model))
+        window.minSize = NSSize(width: 440, height: 400)
+        window.contentView = NSHostingView(rootView: VocabularyEditorView(model: model, suggestions: suggestions))
         window.delegate = self
         return window
     }
@@ -57,12 +77,14 @@ final class VocabularyEditorModel: ObservableObject {
     @Published var error: String?
     var save: () -> Void = {}
     var cancel: () -> Void = {}
+    var applyLine: (String, UUID) -> Void = { _, _ in }
 
     var lexicon: LexiconStore { LexiconStore(from: text) }
 }
 
 private struct VocabularyEditorView: View {
     @ObservedObject var model: VocabularyEditorModel
+    @ObservedObject var suggestions: SuggestionStore
 
     var body: some View {
         let lexicon = model.lexicon
@@ -73,6 +95,35 @@ private struct VocabularyEditorView: View {
                 .font(.callout)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            if !suggestions.items.isEmpty {
+                GroupBox(label: Text("Learned from your edits (\(suggestions.items.count))").font(.caption).fontWeight(.semibold)) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(suggestions.items.prefix(5)) { item in
+                            HStack(spacing: 6) {
+                                Text("\(item.heard) → \(item.term)")
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .lineLimit(1)
+                                Spacer()
+                                if item.heard.lowercased() != item.term.lowercased() {
+                                    Button("+ Alias") { model.applyLine(item.aliasLine, item.id) }
+                                        .controlSize(.small)
+                                }
+                                Button("+ Term") { model.applyLine(item.term, item.id) }
+                                    .controlSize(.small)
+                                Button {
+                                    suggestions.dismiss(id: item.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Dismiss suggestion")
+                            }
+                        }
+                    }
+                    .padding(4)
+                }
+            }
 
             TextEditor(text: $model.text)
                 .font(.system(size: 13, design: .monospaced))
@@ -111,6 +162,6 @@ private struct VocabularyEditorView: View {
             }
         }
         .padding(16)
-        .frame(minWidth: 420, minHeight: 380)
+        .frame(minWidth: 440, minHeight: 400)
     }
 }

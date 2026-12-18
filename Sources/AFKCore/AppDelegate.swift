@@ -13,12 +13,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let overlay = ListeningOverlay()
     private var lexicon = VocabularyStore.load()
     private var lexiconModifiedAt = VocabularyStore.modificationDate()
-    private let vocabularyWindow = VocabularyWindowController()
+    private let suggestions = SuggestionStore()
+    private let editWatcher = EditWatcher()
+    private lazy var vocabularyWindow = VocabularyWindowController(suggestions: suggestions)
     private let history = HistoryStore()
     private let settingsWindow = SettingsWindowController()
-    private lazy var historyWindow = HistoryWindowController(store: history) { [weak self] text in
-        self?.injector.paste(text)
-    }
+    private lazy var historyWindow = HistoryWindowController(
+        store: history,
+        paste: { [weak self] text in self?.injector.paste(text) },
+        retry: { [weak self] entry, done in self?.retryHistoryEntry(entry, completion: done) }
+    )
 
     /// Holds shorter than this are treated as taps; combo taps are passed through to the app.
     private let minimumHold: TimeInterval = 0.15
@@ -99,6 +103,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         keyMonitor.onEscape = { [weak self] in self?.cancelHandsFree() }
         vocabularyWindow.onSave = { [weak self] lexicon in self?.vocabularySaved(lexicon) }
         settingsWindow.onSave = { [weak self] in self?.settingsSaved() }
+        editWatcher.onCorrection = { [weak self] correction in
+            guard let self else { return }
+            if self.suggestions.record(
+                heard: correction.heard,
+                corrected: correction.corrected,
+                existingLexicon: self.lexicon
+            ) {
+                self.refreshVocabularyMenu()
+            }
+        }
         installEditMenu()
 
         if !startListening() {
@@ -182,6 +196,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func hotkeyDown() {
         guard enabled, !isRecordingShortcut else { return }
+        editWatcher.finishNow()
         if capture == .handsFree {
             ignoreNextRelease = true
             stopCapture(finish: true, tail: tailCaptureDelay)
@@ -393,18 +408,39 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         record: Bool,
         duration: TimeInterval?
     ) {
+        let pcm = session.recordedPCM
         session.finish(timeout: 6) { [weak self] result in
             guard let self, self.pendingResultID == id else { return }
             self.pendingResultID = nil
-            self.deliver(result, paste: paste, record: record, duration: duration)
+            self.deliver(result, pcm: pcm, paste: paste, record: record, duration: duration)
         }
         // The session falls back to batch after 6s and batch times out after 20s.
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
             guard let self, self.pendingResultID == id else { return }
             self.pendingResultID = nil
             session.cancel()
-            self.overlay.showNotice("Transcription timed out — try again", symbol: "exclamationmark.triangle.fill", autoHideAfter: 5)
+            if record {
+                self.saveFailedRecording(pcm: pcm, duration: duration, reason: "Timed out")
+            }
+            self.overlay.showNotice("Transcription timed out — recording saved in History to Retry", symbol: "exclamationmark.triangle.fill", autoHideAfter: 5)
         }
+    }
+
+    /// Saves audio for a failed dictation so the user can Retry from History without re-speaking.
+    private func saveFailedRecording(pcm: Data?, duration: TimeInterval?, reason: String) {
+        guard let pcm, pcm.count > AudioRecorder.sampleRate * 2 / 5 else { return }
+        let id = UUID()
+        guard let fileName = history.saveRecording(pcm16: pcm, for: id) else { return }
+        history.add(TranscriptEntry(
+            id: id,
+            text: "[\(reason) — open History to Retry]",
+            rawText: nil,
+            duration: duration,
+            appName: NSWorkspace.shared.frontmostApplication?.localizedName,
+            pasted: false,
+            audioFileName: fileName
+        ))
+        refreshHistoryMenu()
     }
 
     /// The saved input device, or nil (system default) if none is saved or it's unplugged.
@@ -415,24 +451,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         return nil
     }
 
-    private func deliver(_ result: Result<String, Error>, paste: Bool, record: Bool, duration: TimeInterval?) {
+    private func deliver(_ result: Result<String, Error>, pcm: Data? = nil, paste: Bool, record: Bool, duration: TimeInterval?) {
         if case .success = result { setApiProblem(nil) }
         switch result {
         case let .success(text) where !text.isEmpty:
             let withAliases = lexicon.applyReplacements(to: text)
             guard settings.outputStyle == .polished, Polisher.shouldPolish(withAliases) else {
-                finalize(withAliases, raw: withAliases == text ? nil : text, paste: paste, record: record, duration: duration)
+                finalize(withAliases, raw: withAliases == text ? nil : text, pcm: pcm, paste: paste, record: record, duration: duration)
                 return
             }
             if let until = polishPausedUntil, until > Date() {
-                finalize(withAliases, raw: withAliases == text ? nil : text, paste: paste, record: record, duration: duration,
+                finalize(withAliases, raw: withAliases == text ? nil : text, pcm: pcm, paste: paste, record: record, duration: duration,
                          fallbackReason: polishProblem ?? "polish unavailable")
                 return
             }
-            polish(raw: text, prepared: withAliases, paste: paste, record: record, duration: duration)
+            polish(raw: text, prepared: withAliases, pcm: pcm, paste: paste, record: record, duration: duration)
         case .success:
             overlay.showNotice("Didn't catch any speech — try again", symbol: "mic.slash.fill")
         case let .failure(error):
+            if record {
+                saveFailedRecording(pcm: pcm, duration: duration, reason: "Transcription failed")
+            }
             if let problem = Self.apiProblem(for: error) {
                 setApiProblem(problem + " — open Settings…")
                 overlay.showNotice("\(problem) — open AFK → Settings… to test your key", symbol: "key.fill", autoHideAfter: 6)
@@ -478,10 +517,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         overlay.showDone("Settings saved — used from the next recording")
     }
 
-    private func polish(raw: String, prepared: String, paste: Bool, record: Bool, duration: TimeInterval?) {
+    private func polish(raw: String, prepared: String, pcm: Data?, paste: Bool, record: Bool, duration: TimeInterval?) {
         guard case let .success(endpoint) = Endpoint.current(for: .polish) else {
             let stripped = lexicon.applyReplacements(to: Polisher.stripFillers(prepared))
-            finalize(stripped, raw: stripped == raw ? nil : raw, paste: paste, record: record, duration: duration,
+            finalize(stripped, raw: stripped == raw ? nil : raw, pcm: pcm, paste: paste, record: record, duration: duration,
                      fallbackReason: "polish provider not set up (see Settings)")
             return
         }
@@ -509,7 +548,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 self.polishProblem = nil
                 self.polishPausedUntil = nil
                 let final = activeLexicon.applyReplacements(to: polished)
-                self.finalize(final, raw: final == raw ? nil : raw, paste: paste, record: record, duration: duration)
+                self.finalize(final, raw: final == raw ? nil : raw, pcm: pcm, paste: paste, record: record, duration: duration)
             case let .failure(error):
                 let reason = error.localizedDescription
                 if case PolishError.permissionDenied = error {
@@ -518,9 +557,86 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     self.refreshOutputMenu()
                 }
                 let stripped = activeLexicon.applyReplacements(to: Polisher.stripFillers(prepared))
-                self.finalize(stripped, raw: stripped == raw ? nil : raw, paste: paste, record: record, duration: duration,
+                self.finalize(stripped, raw: stripped == raw ? nil : raw, pcm: pcm, paste: paste, record: record, duration: duration,
                               fallbackReason: "polish failed: \(reason)")
             }
+        }
+    }
+
+    /// Re-runs STT + Polish + vocabulary on a History entry's saved WAV recording.
+    private func retryHistoryEntry(
+        _ entry: TranscriptEntry,
+        completion: @escaping @MainActor @Sendable (Result<TranscriptEntry, Error>) -> Void
+    ) {
+        reloadLexiconIfChangedOnDisk()
+        guard let pcm = history.loadRecordingPCM(for: entry) else {
+            completion(.failure(AudioRecorder.RecorderError.noInput))
+            return
+        }
+        let endpoint: Endpoint
+        switch Endpoint.current(for: .speech) {
+        case let .success(e): endpoint = e
+        case let .failure(problem):
+            completion(.failure(problem))
+            return
+        }
+        let activeLexicon = lexicon
+        let processed = AudioDSP.process(pcm16: pcm)
+        let finishSpeech: @Sendable (Result<String, Error>) -> Void = { [weak self] sttResult in
+            Task { @MainActor in
+                guard let self else { return }
+                switch sttResult {
+                case let .failure(err):
+                    completion(.failure(err))
+                case let .success(raw):
+                    let prepared = activeLexicon.applyReplacements(to: raw)
+                    let commit: @MainActor (String, String?) -> Void = { finalText, rawText in
+                        let updated = TranscriptEntry(
+                            id: entry.id,
+                            date: entry.date,
+                            text: finalText,
+                            rawText: rawText,
+                            duration: entry.duration,
+                            appName: entry.appName,
+                            pasted: entry.pasted,
+                            audioFileName: entry.audioFileName
+                        )
+                        self.history.update(updated)
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(finalText, forType: .string)
+                        completion(.success(updated))
+                    }
+                    guard self.settings.outputStyle == .polished,
+                          Polisher.shouldPolish(prepared),
+                          case let .success(polishEndpoint) = Endpoint.current(for: .polish)
+                    else {
+                        commit(prepared, prepared == raw ? nil : raw)
+                        return
+                    }
+                    let cfg = PolishConfig(
+                        endpoint: polishEndpoint,
+                        vocabulary: activeLexicon.termsForPolish,
+                        appName: entry.appName
+                    )
+                    Polisher.polish(prepared, config: cfg) { polishResult in
+                        switch polishResult {
+                        case let .success(polished):
+                            let final = activeLexicon.applyReplacements(to: polished)
+                            commit(final, final == raw ? nil : raw)
+                        case .failure:
+                            let stripped = activeLexicon.applyReplacements(to: Polisher.stripFillers(prepared))
+                            commit(stripped, stripped == raw ? nil : raw)
+                        }
+                    }
+                }
+            }
+        }
+        if endpoint.provider == .xai {
+            var cfg = GrokSttConfig(apiKey: endpoint.apiKey ?? "", keyterms: activeLexicon.keyTermsForStt)
+            cfg.model = endpoint.model
+            GrokBatchStt.transcribe(pcm: processed, config: cfg, completion: finishSpeech)
+        } else {
+            _ = OpenAITranscriber.transcribe(pcm: processed, endpoint: endpoint, vocabulary: activeLexicon.termsForPolish, completion: finishSpeech)
         }
     }
 
@@ -536,22 +652,37 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func finalize(
         _ text: String,
         raw: String?,
+        pcm: Data? = nil,
         paste: Bool,
         record: Bool,
         duration: TimeInterval?,
         fallbackReason: String? = nil
     ) {
         if record {
+            let entryID = UUID()
+            let audioFileName = pcm.flatMap { history.saveRecording(pcm16: $0, for: entryID) }
             history.add(TranscriptEntry(
+                id: entryID,
                 text: text,
                 rawText: raw,
                 duration: duration,
                 appName: NSWorkspace.shared.frontmostApplication?.localizedName,
-                pasted: paste
+                pasted: paste,
+                audioFileName: audioFileName
             ))
             refreshHistoryMenu()
         }
-        if paste { injector.paste(text) }
+        if paste {
+            injector.paste(text) { [weak self] outcome in
+                guard let self else { return }
+                switch outcome {
+                case let .pasted(landing):
+                    self.editWatcher.watch(landing)
+                case .unconfirmed:
+                    self.overlay.showNotice("Copied to clipboard — press ⌘V to paste", symbol: "doc.on.clipboard", autoHideAfter: 4)
+                }
+            }
+        }
         if let fallbackReason {
             let what = paste ? "Pasted original" : "Heard (original): \(text)"
             overlay.showNotice("\(what) — \(fallbackReason)", symbol: "exclamationmark.triangle.fill", autoHideAfter: 4)
@@ -959,7 +1090,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func refreshVocabularyMenu() {
-        vocabularyItem.title = "Vocabulary… (\(lexicon.terms.count) terms)"
+        let pending = suggestions.items.count
+        if pending > 0 {
+            vocabularyItem.title = "Vocabulary… (\(lexicon.terms.count) terms · \(pending) new)"
+        } else {
+            vocabularyItem.title = "Vocabulary… (\(lexicon.terms.count) terms)"
+        }
     }
 
     @objc private func openVocabulary(_ sender: NSMenuItem?) {
@@ -1138,6 +1274,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         if menu === statusItem.menu || menu === microphoneItem.submenu { refreshMicrophoneMenu() }
         if menu === statusItem.menu {
             reloadLexiconIfChangedOnDisk()
+            refreshVocabularyMenu()
             refreshHistoryMenu()
             refreshPermissionMenuItems()
         }

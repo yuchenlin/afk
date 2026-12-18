@@ -153,6 +153,11 @@ public final class GrokSttSession: @unchecked Sendable {
         }
     }
 
+    /// Snapshot of all raw 16 kHz mono PCM16 audio recorded for this utterance.
+    public var recordedPCM: Data {
+        queue.sync { recording }
+    }
+
     // MARK: - Streaming
 
     private func receive() {

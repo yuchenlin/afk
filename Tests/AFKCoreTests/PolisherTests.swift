@@ -113,6 +113,22 @@ final class PolisherTests: XCTestCase {
         XCTAssertTrue(userContent.contains("App: Cursor"))
         XCTAssertTrue(userContent.contains("dummy values"))
         XCTAssertEqual(Polisher.clean("<recent_context>\nApp: X\n</recent_context>\n你好"), "你好")
+        XCTAssertEqual(Polisher.clean("<output>\n测试\n</output>"), "测试")
+    }
+
+    func testSplitForPolishCutsOnLanguageSwitchAndLength() {
+        let shortMixed = "我们的服务用 Kubernetes 部署，需要 scale out。"
+        XCTAssertEqual(Polisher.splitForPolish(shortMixed), [shortMixed], "single Chinese sentence with English jargon stays one piece")
+
+        let alternating = "We need to make sure all of the evaluation benchmarks are completely reproducible before Friday. 另外我们还要检查一下模型在长文本下的表现，看看有没有明显的退化或者异常输出。"
+        let parts = Polisher.splitForPolish(alternating)
+        XCTAssertEqual(parts.count, 2, "whole-sentence language switch splits cleanly")
+        XCTAssertTrue(parts[0].hasPrefix("We need"))
+        XCTAssertTrue(parts[1].hasPrefix("另外我们"))
+
+        let longZH = Array(repeating: "这是用来测试长段落自动切分功能的中文句子。", count: 22).joined()
+        let longParts = Polisher.splitForPolish(longZH, maxWords: 150)
+        XCTAssertGreaterThan(longParts.count, 1, "long transcript splits into <=maxWords pieces")
     }
 
     private func response(_ status: Int, _ json: String) -> (Data, URLResponse) {

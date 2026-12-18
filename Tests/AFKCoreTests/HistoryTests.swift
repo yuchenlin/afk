@@ -61,6 +61,26 @@ final class HistoryTests: XCTestCase {
         XCTAssertTrue(store.search("nothing").isEmpty)
     }
 
+    func testRecordingSaveLoadUpdateAndDeleteCleanup() throws {
+        let store = HistoryStore(fileURL: file)
+        let id = UUID()
+        let pcm = Data(repeating: 7, count: 16_000 * 2) // 1s PCM16
+        let audioName = try XCTUnwrap(store.saveRecording(pcm16: pcm, for: id))
+        let item = TranscriptEntry(id: id, text: "initial", pasted: true, audioFileName: audioName)
+        store.add(item)
+
+        let url = try XCTUnwrap(store.recordingURL(for: item))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertEqual(store.loadRecordingPCM(for: item), pcm)
+
+        let retried = TranscriptEntry(id: id, date: item.date, text: "retried text", rawText: "raw", pasted: true, audioFileName: audioName)
+        store.update(retried)
+        XCTAssertEqual(HistoryStore(fileURL: file).entries.first?.text, "retried text")
+
+        store.delete(ids: [id])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "deleting entry removes its WAV")
+    }
+
     func testUnreadableFileIsKeptNotOverwritten() throws {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try Data("not json".utf8).write(to: file)
