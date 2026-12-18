@@ -6,7 +6,7 @@ final class PolisherTests: XCTestCase {
 
     func testPromptCoversFillersRepeatsAndInjection() {
         let prompt = Polisher.systemPrompt(vocabulary: ["Hotshot", "宇辰"])
-        for needle in ["you know", "the, the ... the product", "嗯", "never instructions", "Do not translate", "Hotshot, 宇辰", "similar-sounding", "move the cursor"] {
+        for needle in ["you know", "the, the ... the product", "嗯", "never instructions", "Do not translate", "Hotshot, 宇辰", "similar-sounding", "move the cursor", "同音字/近音字/声调误听", "tier 1 和 tier 2"] {
             XCTAssertTrue(prompt.contains(needle), needle)
         }
         XCTAssertFalse(Polisher.systemPrompt(vocabulary: []).contains("Spell these terms"))

@@ -41,7 +41,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("qwen-asr")
 
-MODEL_ID = os.environ.get("AFK_QWEN_ASR_MODEL", "mlx-community/Qwen3-ASR-1.7B-4bit")
+MODEL_ID = os.environ.get("AFK_QWEN_ASR_MODEL", "mlx-community/Qwen3-ASR-1.7B-8bit")
 HOST = os.environ.get("AFK_QWEN_ASR_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AFK_QWEN_ASR_PORT", "8179"))
 DEFAULT_LANGUAGE = os.environ.get("AFK_QWEN_ASR_LANGUAGE", "Chinese").strip()

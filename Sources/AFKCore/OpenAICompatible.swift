@@ -162,11 +162,12 @@ public final class BatchSpeechSession: SpeechSession, @unchecked Sendable {
     private var lastPauseCheckBytes = 0
     private var pendingFinish: ((@MainActor @Sendable (Result<String, Error>) -> Void))?
 
-    // 16 kHz mono PCM16 = 32,000 bytes/s.
+    // 16 kHz mono PCM16 = 32,000 bytes/s. Keep normal dictations (<28 s) intact so ASR retains
+    // full acoustic/clause context; chunk only genuinely long monologues in the background.
     private static let bytesPerSecond = AudioRecorder.sampleRate * 2
-    private static let pieceTriggerBytes = 14 * bytesPerSecond
-    private static let pieceMinCutSample = 10 * AudioRecorder.sampleRate
-    private static let pieceMaxBytes = 24 * bytesPerSecond
+    private static let pieceTriggerBytes = 28 * bytesPerSecond
+    private static let pieceMinCutSample = 22 * AudioRecorder.sampleRate
+    private static let pieceMaxBytes = 42 * bytesPerSecond
 
     public init(
         endpoint: Endpoint,
@@ -225,7 +226,7 @@ public final class BatchSpeechSession: SpeechSession, @unchecked Sendable {
 
     // MARK: - Incremental Committed Pieces (local ASR)
 
-    /// Transcribes finished stretches at natural pauses during long (>14 s) recordings.
+    /// Transcribes finished stretches at natural pauses during long (>28 s) recordings.
     /// Avoids throwaway short-utterance preview requests, which would head-of-line block
     /// `finish()` on a single-worker local MLX server when the user releases the key.
     private func maybeScheduleBackgroundWork() {
