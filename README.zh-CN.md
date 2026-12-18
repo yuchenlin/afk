@@ -21,14 +21,18 @@
 ## 功能特点
 
 - **按住说话**（或免提模式）— 菜单栏启动，实时转写胶囊，粘贴到光标处
-- **多服务商 STT 与润色** — xAI Grok、OpenRouter、OpenAI、本地 Whisper、Ollama、自定义（自带密钥 BYOK）
-- **词汇表** — 自定义人名与术语，按你写的方式识别
-- **历史记录** — 本地搜索 / 复制 / 粘贴过往转写
-- **隐私路径** — 可完全本地（Whisper + Ollama），或使用你自己的云端密钥
+- **多服务商 STT 与润色** — xAI Grok、OpenRouter、OpenAI、本地 Qwen3-ASR（Apple Silicon MLX）、本地 Whisper、Ollama / `mlx_lm`、自定义（自带密钥 BYOK）
+- **三种输出模式** — **Polished**（LLM 润色、中英混说与同音错词修复）、**Fast (Local)**（0 ms 本地去语气词与别名替换）、**Original**（原文）
+- **词汇表与自动学习** — 支持最多 500 词 + `Term = 错听1, 错听2` 确定性替换规则、iCloud 同步，以及手动修改粘贴结果后的自动纠错建议
+- **历史记录与音频重试** — 本地搜索 / 复制 / 粘贴，自动保留最近 50 条私密 WAV 录音，支持回放与一键重试
+- **隐私路径** — 可完全本地（Qwen3-ASR / Whisper + `mlx_lm` / Ollama），或使用你自己的云端密钥
 
-## 先前工作
+## 先前工作与致谢
 
-见 [docs/PRIOR_ART.md](docs/PRIOR_ART.md)。Fn + 粘贴改编自 [Scribe](https://github.com/xiangst0816/scribe)（MIT）。
+见 [docs/PRIOR_ART.md](docs/PRIOR_ART.md)。
+
+- **[Scribe](https://github.com/xiangst0816/scribe)**（MIT）— `KeyMonitor` 的 Fn 监听与剪贴板/输入法粘贴机制改编自 Scribe 并保留署名。
+- **[Voxt](https://github.com/sgl-project/sglang-omni/tree/main/Voxt)** 与 **[hehehai/voxt](https://github.com/hehehai/voxt)** / **[VoxtMini](https://github.com/hehehai/VoxtMini)**（Apache-2.0）— AFK 的本地听写链路在多处设计上受益于 Voxt 的开源经验与评测，包括：音频 DSP（80 Hz 高通滤波、语音帧归一化与削峰限制）、本地 Qwen3-ASR MLX 护栏（缓存上限、静默窗口切分、词典回显截断）、长口述后台停顿分段、AASR 风格润色提示词与分片、`changeCount` 守卫的多类型剪贴板恢复、历史音频留存重试，以及粘贴后手动编辑自动学习词表别名（均在 AFK 中独立实现，未直接拷贝代码）。
 
 ## 下载与安装（Mac）
 
@@ -111,6 +115,17 @@ make dmg            # → dist/AFK-<version>.dmg
 
 无需 API 密钥。安装 [Ollama](https://ollama.com/)，拉取聊天模型（AFK 默认 `qwen2.5:0.5b`），基址保持 `http://localhost:11434/v1`（也可在设置中修改）。语音转写需另选服务商（如本地 Whisper 或云端 STT）。
 
+### 本地 Qwen3-ASR 与本地 MLX 润色（Apple Silicon）
+
+无需 API 密钥，在 Apple Silicon Mac 上获得高质量本地中英混说识别：
+
+```bash
+scripts/local-qwen-asr.sh          # Qwen3-ASR-1.7B-8bit，监听 http://127.0.0.1:8179/v1
+scripts/local-polish.sh            # 可选：Qwen3-4B-Instruct-2507-4bit（mlx_lm + KV Cache），监听 http://127.0.0.1:8180/v1
+```
+
+在 **设置…** 中将 **语音转写 → 自定义** 指向 `http://127.0.0.1:8179/v1`（模型填 `mlx-community/Qwen3-ASR-1.7B-8bit`）；如需本地润色，可将 **润色 → Ollama（本地）** 指向 `http://127.0.0.1:8180/v1`。
+
 ### 本地 Whisper（whisper.cpp，仅语音转写）
 
 无需 API 密钥。在终端运行：
@@ -146,10 +161,10 @@ scripts/local-whisper.sh [base|small|large-v3-turbo-q5_0]
 4. 短按（<150ms）会把 ⌘G 传给当前应用，因此「查找下一个」等功能仍可用
 5. 菜单 → **快捷键** → 选择 ⌘G（默认）或 Fn，或 **录制新快捷键…**（Esc 取消）。自定义快捷键需含 ⌘、⌃ 或 ⌥，除非是 F 键；选择会跨启动持久保存
 6. 菜单 → **说话模式**：**按住说话**（默认）或 **免提** — 轻点开始，再点结束，Esc 取消；按住仍可作为按住说话。可选 **停顿后自动停止**：约 2.5 秒无新词则结束（10 秒无语音则放弃；免提最长 5 分钟）
-7. 菜单 → **输出**：**润色**（默认）将转写送入聊天模型，去掉语气词（um、you know、嗯、呃）、口吃与假起头，并修正标点，但不改写内容。**原文**则粘贴听到的内容。若润色失败或过慢（4 秒），会粘贴原文并由胶囊说明原因。历史会保留两个版本。
-8. 菜单 → **词汇表…**：自有词与短语，每行一个（人名、产品名、术语）。作为关键词发送（最多 100 条，每条 ≤ 50 字符），以便按你写的方式识别与拼写。保存在 `~/Library/Application Support/AFK/lexicon.txt`，并在可用时经 iCloud KVS 同步到 iPhone
-9. 菜单 → **麦克风**：系统默认或指定输入；选择会持久保存，设备拔出时回退到默认
-10. 菜单 → **历史… (N)**：每条转写含时间、目标应用与长度，最新在前。可搜索、**复制**、**粘贴到上一应用**、**删除**、**全部清除…**。仅保存在本地 `~/Library/Application Support/AFK/history.json`（权限 600）
+7. 菜单 → **输出**：**Polished**（默认）将转写送入聊天模型，去掉语气词（um、you know、嗯、呃）、口吃与假起头，修复中英混说与同音错词并补全标点，不改写原意。**Fast (Local)** 直接在本地 0 ms 去语气词 + 应用别名规则，不等待 LLM。**Original** 粘贴原文（保留显式别名替换）。历史会保留两个版本。
+8. 菜单 → **词汇表…**：自有词与短语，每行一个，支持 `Term = 错听1, 错听2` 确定性替换规则（前 50 词送本地 Qwen3-ASR，前 100 词送 xAI STT，最多 500 词 + 全部别名送润色）。保存在 `~/Library/Application Support/AFK/lexicon.txt`（磁盘修改自动热加载，可用时经 iCloud KVS 同步到 iPhone）；修改刚粘贴的文字还会自动弹出 **Suggestions** 一键收录。
+9. 菜单 → **麦克风**：系统默认或指定输入；选择会持久保存，设备拔出时回退到默认（内置麦启用系统 Voice Processing，外接耳麦自动使用 AFK 内置音频 DSP）
+10. 菜单 → **历史… (N)**：每条转写含时间、目标应用与长度，最新在前。可搜索、**播放**、**重试**、**复制**、**粘贴到上一应用**、**删除**、**全部清除…**。仅保存在本地 `~/Library/Application Support/AFK/history.json`（权限 600），并在 `recordings/` 下滚动保留最近 50 条私密 WAV 录音
 11. 菜单 → **设置…**（⌘,）：分别为语音转写与润色选择**服务商与模型**，粘贴 API 密钥（掩码显示），并**测试**两者。密钥缺失或被拒时菜单显示 ⚠️
 12. 菜单 → **复制上次转写** — 若粘贴到了错误位置
 13. 菜单 → **已启用** — 开关监听

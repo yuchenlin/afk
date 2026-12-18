@@ -21,14 +21,18 @@ Hold the shortcut → your Mac’s mic streams to the speech-to-text provider yo
 ## Features
 
 - **Hold-to-talk** (or Hands-Free) from the menu bar — live transcript pill, paste at caret
-- **Multi-provider STT & polish** — xAI Grok, OpenRouter, OpenAI, Local Whisper, Ollama, Custom (BYOK)
-- **Vocabulary** — custom names and jargon recognized as written
-- **History** — local search/copy/paste of past transcripts
-- **Privacy paths** — fully local (Whisper + Ollama) or your own cloud keys
+- **Multi-provider STT & polish** — xAI Grok, OpenRouter, OpenAI, Local Qwen3-ASR (Apple Silicon MLX), Local Whisper, Ollama / `mlx_lm`, Custom (BYOK)
+- **Three output modes** — **Polished** (LLM cleanup, homophone & code-switching repair), **Fast (Local)** (0 ms local filler & alias cleanup), or **Original**
+- **Vocabulary & edit learning** — up to 500 terms + `Term = alias1, alias2` rules, iCloud sync, and automatic suggestions when you fix a pasted transcript
+- **History with audio retry** — local search/copy/paste plus rolling 50 private WAV clips for playback and one-click Retry
+- **Privacy paths** — fully local (Qwen3-ASR / Whisper + `mlx_lm` / Ollama) or your own cloud keys
 
-## Prior art
+## Prior art & credits
 
-See [docs/PRIOR_ART.md](docs/PRIOR_ART.md). Fn + paste adapted from [Scribe](https://github.com/xiangst0816/scribe) (MIT).
+See [docs/PRIOR_ART.md](docs/PRIOR_ART.md).
+
+- **[Scribe](https://github.com/xiangst0816/scribe)** (MIT) — Fn hotkey monitoring and clipboard/IME paste mechanics adapted with attribution.
+- **[Voxt](https://github.com/sgl-project/sglang-omni/tree/main/Voxt)** & **[hehehai/voxt](https://github.com/hehehai/voxt)** / **[VoxtMini](https://github.com/hehehai/VoxtMini)** (Apache-2.0) — AFK benefited significantly from Voxt's design insights across the local dictation pipeline: audio DSP (80 Hz high-pass, speech-frame normalization, peak limiting), Qwen3-ASR MLX guardrails (cache limits, quiet-window chunking, dictionary-echo stripping), background pause-cut pieces for long local recordings, AASR-inspired cleanup prompt rules & chunking, `changeCount`-guarded multi-type clipboard restore, rolling history audio retry, and post-paste edit learning for vocabulary aliases (implemented cleanly in AFK; no code copied).
 
 ## Download & install (Mac)
 
@@ -111,6 +115,17 @@ Docs quickstart: [docs.x.ai](https://docs.x.ai/developers/quickstart).
 
 No API key. Install [Ollama](https://ollama.com/), pull a chat model (AFK’s default is `qwen2.5:0.5b`), leave the base URL at `http://localhost:11434/v1` (or edit in Settings). Speech must use another provider (e.g. Local Whisper or a cloud STT).
 
+### Local Qwen3-ASR & Local MLX Polish (Apple Silicon)
+
+No API key. For strong Chinese–English code-switching locally on Apple Silicon:
+
+```bash
+scripts/local-qwen-asr.sh          # Qwen3-ASR-1.7B-8bit on http://127.0.0.1:8179/v1
+scripts/local-polish.sh            # optional: Qwen3-4B-Instruct-2507-4bit (mlx_lm + KV cache) on http://127.0.0.1:8180/v1
+```
+
+In **Settings…**, point **Speech-to-text → Custom** to `http://127.0.0.1:8179/v1` (model `mlx-community/Qwen3-ASR-1.7B-8bit`), and optionally point **Polish → Ollama (local)** to `http://127.0.0.1:8180/v1`.
+
 ### Local Whisper (whisper.cpp, speech only)
 
 No API key. In a terminal:
@@ -146,10 +161,10 @@ With Local Whisper + Ollama, nothing leaves the Mac; AFK preloads the Ollama mod
 4. A quick tap (<150ms) passes ⌘G through to the app, so Find Next still works
 5. Menu → **Shortcut** → pick ⌘G (default) or Fn, or **Record New Shortcut…** (Esc cancels). Custom shortcuts need ⌘, ⌃ or ⌥ unless they're F-keys; the choice persists across launches
 6. Menu → **Talk Mode**: **Hold to Talk** (default) or **Hands-Free** — tap to start, tap again to finish, Esc cancels; holding still works as push-to-talk. Optional **Auto-Stop After a Pause** finishes once no new words arrive for 2.5 s (gives up after 10 s with no speech; hands-free recordings cap at 5 min)
-7. Menu → **Output**: **Polished** (default) sends the transcript through a chat model to remove fillers (um, you know, 嗯, 呃), stutters, and false starts, and to fix punctuation, without rewording. **Original** pastes exactly what was heard. If polishing fails or is too slow (4 s), the original is pasted and the pill says why. History keeps both versions.
-8. Menu → **Vocabulary…**: your own words and phrases, one per line (names, product terms, jargon). They're sent as key terms (max 100, each ≤ 50 characters) so they're recognized and spelled as written. Stored in `~/Library/Application Support/AFK/lexicon.txt` and synced to iPhone via iCloud KVS when available
-9. Menu → **Microphone**: System Default or a specific input; the choice persists and falls back to the default if that device is unplugged
-10. Menu → **History… (N)**: every transcript with time, target app, and length, newest first. Search, **Copy**, **Paste into Previous App**, **Delete**, and **Clear All…**. Saved locally in `~/Library/Application Support/AFK/history.json` (mode 600)
+7. Menu → **Output**: **Polished** (default) sends the transcript through a chat model to remove fillers (um, you know, 嗯, 呃), stutters, false starts, and homophone/code-switching mishearings, and to fix punctuation without rewording. **Fast (Local)** runs instant (0 ms) local filler stripping + alias rules with no LLM wait. **Original** pastes what was heard (plus explicit alias rules). History keeps both versions.
+8. Menu → **Vocabulary…**: your own words and phrases, one per line, with optional `Term = mishear1, mishear2` deterministic replacement rules. Top 50 go to local Qwen3-ASR, first 100 to xAI STT, and up to 500 + all aliases to Polish. Stored in `~/Library/Application Support/AFK/lexicon.txt` (hot-reloaded on change, synced to iPhone via iCloud KVS when available). Editing a freshly pasted transcript surfaces one-click **Suggestions** here.
+9. Menu → **Microphone**: System Default or a specific input; the choice persists and falls back to the default if that device is unplugged (Voice Processing is used on built-in mics; external headsets use AFK's built-in audio DSP)
+10. Menu → **History… (N)**: every transcript with time, target app, and length, newest first. Search, **Play**, **Retry**, **Copy**, **Paste into Previous App**, **Delete**, and **Clear All…**. Saved locally in `~/Library/Application Support/AFK/history.json` (mode 600), with rolling 50 private WAV recordings under `recordings/`
 11. Menu → **Settings…** (⌘,): choose a **provider and model** separately for speech-to-text and polish, paste API keys (masked), and **Test** both. The menu shows ⚠️ when a key is missing or rejected
 12. Menu → **Copy Last Transcript** if a paste went to the wrong place
 13. Menu → **Enabled** toggles the listener
