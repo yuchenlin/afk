@@ -135,6 +135,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             warmMicrophone()
         }
         refreshPermissionMenuItems()
+        warmUpPolishModelIfLocal()
         runSelfTestIfRequested()
 
         NotificationCenter.default.addObserver(
