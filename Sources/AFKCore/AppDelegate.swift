@@ -332,8 +332,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         session.start()
         self.session = session
         capture = kind
-        warmUpSpeechModelIfLocal(endpoint)
-        warmUpPolishModelIfLocal()
+        if endpoint.provider.hasEditableBaseURL {
+            // Avoid waking two local MLX/GPU models at the exact same instant (they fight over
+            // unified memory and SSD swap); let local ASR page in exclusively first.
+            warmUpSpeechModelIfLocal(endpoint)
+        } else {
+            warmUpPolishModelIfLocal()
+        }
         captureIsSelfTest = selfTestStartingCapture
         captureStartedAt = start
         pauseDetector = PauseDetector(startedAt: start)
