@@ -46,6 +46,7 @@ HOST = os.environ.get("AFK_QWEN_ASR_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AFK_QWEN_ASR_PORT", "8179"))
 DEFAULT_LANGUAGE = os.environ.get("AFK_QWEN_ASR_LANGUAGE", "Chinese").strip()
 CACHE_LIMIT_MB = int(os.environ.get("AFK_QWEN_ASR_CACHE_MB", "512"))
+WIRED_LIMIT_MB = int(os.environ.get("AFK_QWEN_ASR_WIRED_MB", "3072"))
 CHUNK_SECONDS = float(os.environ.get("AFK_QWEN_ASR_CHUNK_SECONDS", "60"))
 
 LIST_MARKS = set(",，、;；/ \t\n\u3000")
@@ -273,6 +274,17 @@ def _write_temp_wav(pcm: bytes, rate: int) -> tuple[str, float]:
 
 def _load_and_warmup() -> None:
     global _model, _last_active_at
+    if WIRED_LIMIT_MB > 0 and hasattr(mx, "set_wired_limit"):
+        try:
+            info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+            max_rec = int(info.get("max_recommended_working_set_size", 0) or 0)
+            target = WIRED_LIMIT_MB * 1024 * 1024
+            if max_rec > 0:
+                target = min(target, max_rec)
+            mx.set_wired_limit(target)
+            log.info("Set MLX wired memory limit to %d MB", target // (1024 * 1024))
+        except Exception as exc:
+            log.warning("Could not set MLX wired limit: %s", exc)
     if CACHE_LIMIT_MB > 0:
         try:
             mx.set_cache_limit(CACHE_LIMIT_MB * 1024 * 1024)
@@ -308,6 +320,7 @@ def health():
         "model": MODEL_ID,
         "language": resolve_language(None) or "auto",
         "cache_limit_mb": CACHE_LIMIT_MB,
+        "wired_limit_mb": WIRED_LIMIT_MB,
         "chunk_seconds": CHUNK_SECONDS,
         "ready": _model is not None,
     }
